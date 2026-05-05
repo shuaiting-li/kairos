@@ -43,15 +43,29 @@
     recentEmails: SourceEmailSummary[];
   };
 
+  type AccountSummary = {
+    id: number;
+    provider: "google";
+    providerAccountId: string;
+    email: string;
+    displayName: string | null;
+    scopes: string;
+    connectedAt: string;
+    tokenExpiresAt: string | null;
+  };
+
   let dashboard = $state<DashboardData>({
     pendingActions: [],
     schedule: [],
     recentEmails: [],
   });
+  let accounts = $state<AccountSummary[]>([]);
+  let googleAccounts = $derived(accounts.filter((account) => account.provider === "google"));
   let sender = $state("alex@example.com");
   let subject = $state("Coffee");
   let body = $state("Let's meet Thursday 3pm at Costa Coffee on Strand.");
   let isBusy = $state(false);
+  let isAccountBusy = $state(false);
   let errorMessage = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
@@ -60,7 +74,21 @@
   });
 
   async function refresh() {
-    dashboard = await invoke<DashboardData>("load_dashboard");
+    try {
+      const [dashboardData, accountData] = await Promise.all([
+        invoke<DashboardData>("load_dashboard"),
+        invoke<AccountSummary[]>("list_accounts"),
+      ]);
+
+      dashboard = dashboardData;
+      accounts = accountData;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    }
+  }
+
+  async function refreshAccounts() {
+    accounts = await invoke<AccountSummary[]>("list_accounts");
   }
 
   async function analyzeEmail() {
@@ -135,6 +163,38 @@
     }
   }
 
+  async function connectGoogle() {
+    isAccountBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      const account = await invoke<AccountSummary>("connect_google_account");
+
+      await refreshAccounts();
+      notice = `Connected ${account.email}.`;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isAccountBusy = false;
+    }
+  }
+
+  async function disconnectGoogle(accountId: number) {
+    isAccountBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      accounts = await invoke<AccountSummary[]>("disconnect_google_account", { accountId });
+      notice = "Google account disconnected.";
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isAccountBusy = false;
+    }
+  }
+
   function loadDeadlineSample() {
     sender = "maya@example.com";
     subject = "Budget review";
@@ -186,6 +246,25 @@
       hour: "numeric",
       minute: "2-digit",
     }).format(date);
+  }
+
+  function scopeSummary(scopes: string) {
+    const values = scopes.split(/\s+/).filter(Boolean);
+    const labels: string[] = [];
+
+    if (values.includes("email") || values.includes("profile") || values.includes("openid")) {
+      labels.push("Profile");
+    }
+
+    if (values.includes("https://www.googleapis.com/auth/gmail.readonly")) {
+      labels.push("Gmail read");
+    }
+
+    if (values.includes("https://www.googleapis.com/auth/calendar.events")) {
+      labels.push("Calendar events");
+    }
+
+    return labels.length > 0 ? labels.join(", ") : "No scopes recorded";
   }
 </script>
 
@@ -348,6 +427,63 @@
     </section>
 
     <aside class="grid min-w-0 gap-4">
+      <section class="rounded-lg border border-zinc-200 bg-white">
+        <div class="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
+          <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Accounts</h2>
+          <span class="rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
+            {googleAccounts.length > 0 ? "Google" : "None"}
+          </span>
+        </div>
+        <div class="space-y-3 p-4">
+          {#if googleAccounts.length === 0}
+            <button
+              class="w-full rounded-md bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+              type="button"
+              disabled={isAccountBusy}
+              onclick={() => void connectGoogle()}
+            >
+              {isAccountBusy ? "Connecting" : "Connect Google"}
+            </button>
+          {:else}
+            {#each googleAccounts as account}
+              <article class="rounded-lg border border-zinc-200 p-3">
+                <div class="flex min-w-0 items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <p class="text-xs font-semibold uppercase tracking-normal text-emerald-700">Connected</p>
+                    <h3 class="mt-1 break-words text-sm font-semibold">
+                      {account.displayName || account.email}
+                    </h3>
+                    {#if account.displayName}
+                      <p class="mt-1 break-words text-xs text-zinc-500">{account.email}</p>
+                    {/if}
+                  </div>
+                </div>
+
+                <dl class="mt-3 grid gap-2 text-sm">
+                  <div>
+                    <dt class="text-zinc-500">Scopes</dt>
+                    <dd class="break-words font-medium text-zinc-900">{scopeSummary(account.scopes)}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-zinc-500">Token Expiry</dt>
+                    <dd class="font-medium text-zinc-900">{formatDateTime(account.tokenExpiresAt)}</dd>
+                  </div>
+                </dl>
+
+                <button
+                  class="mt-3 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                  type="button"
+                  disabled={isAccountBusy}
+                  onclick={() => void disconnectGoogle(account.id)}
+                >
+                  Disconnect
+                </button>
+              </article>
+            {/each}
+          {/if}
+        </div>
+      </section>
+
       <section class="rounded-lg border border-zinc-200 bg-white">
         <div class="border-b border-zinc-200 px-4 py-3">
           <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Local Schedule</h2>
