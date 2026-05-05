@@ -12,7 +12,7 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 
-# Environment
+# Local environment and OAuth credentials
 .env
 .env.*
 !.env.example
