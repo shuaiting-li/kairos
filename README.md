@@ -104,12 +104,12 @@ the credentials through local environment variables:
 
 ```bash
 KAIROS_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-KAIROS_GOOGLE_CLIENT_SECRET=your-local-client-secret
 ```
 
 `KAIROS_GOOGLE_CLIENT_SECRET` is required for some Google Desktop OAuth clients.
-Keep these values in an ignored local file such as `.env`; never commit real
-OAuth credentials.
+Add it to your local `.env` with the client secret value when your client
+requires it. Keep these values in an ignored local file such as `.env`; never
+commit real OAuth credentials.
 
 Before running the app locally:
 
