@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   check:
@@ -28,7 +29,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: latest
+          version: 11.0.4
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -37,7 +38,25 @@ jobs:
           cache: pnpm
 
       - name: Install frontend dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: Secret scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          patterns=(
+            'GOCS''PX-[A-Za-z0-9_-]+'
+            'ya29\.[A-Za-z0-9_-]+'
+            'BEGIN OPEN''SSH PRIVATE KEY'
+            'BEGIN RSA ''PRIVATE KEY'
+            'KAIROS_GOOGLE_CLIENT_''SECRET=.+'
+          )
+          for pattern in "${patterns[@]}"; do
+            if git grep -IEn -- "$pattern" -- ':!pnpm-lock.yaml' ':!src-tauri/Cargo.lock'; then
+              echo "Potential committed secret matched pattern: $pattern"
+              exit 1
+            fi
+          done
 
       - name: SvelteKit sync
         run: pnpm svelte-kit sync
@@ -53,6 +72,9 @@ jobs:
 
       - name: Cargo clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      - name: Cargo fmt
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml

@@ -3,6 +3,7 @@
 	"version": "0.2.0-alpha.1",
 	"description": "",
 	"type": "module",
+	"packageManager": "pnpm@11.0.4",
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
