@@ -1,6 +1,397 @@
-<div class="flex min-h-screen items-center justify-center bg-gray-50 dark:bg-gray-900">
-  <div class="text-center">
-    <h1 class="text-4xl font-bold text-gray-900 dark:text-white">Kairos</h1>
-    <p class="mt-2 text-lg text-gray-600 dark:text-gray-400">Your AI secretary</p>
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+
+  type PendingAction = {
+    id: number;
+    emailId: number;
+    kind: "event" | "task";
+    title: string;
+    summary: string;
+    startAt: string | null;
+    endAt: string | null;
+    deadlineAt: string | null;
+    location: string | null;
+    sourceExcerpt: string;
+    status: string;
+    createdAt: string;
+  };
+
+  type ScheduleItem = {
+    id: number;
+    actionId: number;
+    kind: "event" | "task";
+    title: string;
+    startAt: string;
+    endAt: string;
+    location: string | null;
+    sourceExcerpt: string;
+    createdAt: string;
+  };
+
+  type SourceEmailSummary = {
+    id: number;
+    sender: string;
+    subject: string;
+    sourceExcerpt: string;
+    createdAt: string;
+  };
+
+  type DashboardData = {
+    pendingActions: PendingAction[];
+    schedule: ScheduleItem[];
+    recentEmails: SourceEmailSummary[];
+  };
+
+  let dashboard = $state<DashboardData>({
+    pendingActions: [],
+    schedule: [],
+    recentEmails: [],
+  });
+  let sender = $state("alex@example.com");
+  let subject = $state("Coffee");
+  let body = $state("Let's meet Thursday 3pm at Costa Coffee on Strand.");
+  let isBusy = $state(false);
+  let errorMessage = $state<string | null>(null);
+  let notice = $state<string | null>(null);
+
+  onMount(() => {
+    void refresh();
+  });
+
+  async function refresh() {
+    dashboard = await invoke<DashboardData>("load_dashboard");
+  }
+
+  async function analyzeEmail() {
+    isBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      const created = await invoke<PendingAction[]>("analyze_email", {
+        input: {
+          sender,
+          subject,
+          body,
+          receivedAt: null,
+        },
+      });
+
+      await refresh();
+      notice =
+        created.length === 0
+          ? "No scheduling action detected."
+          : `Created ${created.length} pending action${created.length === 1 ? "" : "s"}.`;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isBusy = false;
+    }
+  }
+
+  async function approveAction(actionId: number) {
+    isBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      dashboard = await invoke<DashboardData>("approve_action", { actionId });
+      notice = "Action approved.";
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isBusy = false;
+    }
+  }
+
+  async function declineAction(actionId: number) {
+    isBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      dashboard = await invoke<DashboardData>("decline_action", { actionId });
+      notice = "Action declined.";
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isBusy = false;
+    }
+  }
+
+  async function resetDemoData() {
+    isBusy = true;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      dashboard = await invoke<DashboardData>("reset_demo_data");
+      notice = "Local data cleared.";
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      isBusy = false;
+    }
+  }
+
+  function loadDeadlineSample() {
+    sender = "maya@example.com";
+    subject = "Budget review";
+    body = "Please submit the budget review by March 28th.";
+  }
+
+  function messageFrom(error: unknown) {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function formatDateTime(value: string | null) {
+    if (!value) {
+      return "Unscheduled";
+    }
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+      return value;
+    }
+
+    return new Intl.DateTimeFormat(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(date);
+  }
+
+  function actionTime(action: PendingAction) {
+    return action.kind === "event"
+      ? `${formatDateTime(action.startAt)} - ${formatTime(action.endAt)}`
+      : `Due ${formatDateTime(action.deadlineAt)}`;
+  }
+
+  function formatTime(value: string | null) {
+    if (!value) {
+      return "";
+    }
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+      return value;
+    }
+
+    return new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(date);
+  }
+</script>
+
+<svelte:head>
+  <title>Kairos</title>
+</svelte:head>
+
+<main class="min-h-screen bg-zinc-100 text-zinc-950">
+  <header class="border-b border-zinc-200 bg-white">
+    <div class="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4">
+      <div class="min-w-0">
+        <h1 class="text-xl font-semibold tracking-normal">Kairos</h1>
+        <p class="text-sm text-zinc-500">Local approval loop</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          type="button"
+          disabled={isBusy}
+          onclick={refresh}
+        >
+          Refresh
+        </button>
+        <button
+          class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          type="button"
+          disabled={isBusy}
+          onclick={resetDemoData}
+        >
+          Clear
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="mx-auto grid max-w-7xl gap-4 px-5 py-5 lg:grid-cols-[minmax(280px,0.9fr)_minmax(0,1.15fr)_minmax(280px,0.85fr)]">
+    <section class="min-w-0 rounded-lg border border-zinc-200 bg-white">
+      <div class="border-b border-zinc-200 px-4 py-3">
+        <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Email Intake</h2>
+      </div>
+      <form class="space-y-4 p-4" onsubmit={(event) => { event.preventDefault(); void analyzeEmail(); }}>
+        <label class="block">
+          <span class="mb-1 block text-sm font-medium text-zinc-700">Sender</span>
+          <input
+            class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+            bind:value={sender}
+            autocomplete="email"
+          />
+        </label>
+
+        <label class="block">
+          <span class="mb-1 block text-sm font-medium text-zinc-700">Subject</span>
+          <input
+            class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+            bind:value={subject}
+          />
+        </label>
+
+        <label class="block">
+          <span class="mb-1 block text-sm font-medium text-zinc-700">Body</span>
+          <textarea
+            class="min-h-40 w-full resize-y rounded-md border border-zinc-300 px-3 py-2 text-sm leading-6 outline-none focus:border-zinc-900"
+            bind:value={body}
+          ></textarea>
+        </label>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            class="rounded-md bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+            type="submit"
+            disabled={isBusy}
+          >
+            Analyze
+          </button>
+          <button
+            class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            type="button"
+            disabled={isBusy}
+            onclick={loadDeadlineSample}
+          >
+            Deadline Sample
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="min-w-0 rounded-lg border border-zinc-200 bg-white">
+      <div class="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
+        <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Pending Actions</h2>
+        <span class="rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
+          {dashboard.pendingActions.length}
+        </span>
+      </div>
+
+      <div class="space-y-3 p-4">
+        {#if errorMessage}
+          <p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{errorMessage}</p>
+        {/if}
+
+        {#if notice}
+          <p class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{notice}</p>
+        {/if}
+
+        {#if dashboard.pendingActions.length === 0}
+          <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
+            No pending actions.
+          </p>
+        {:else}
+          {#each dashboard.pendingActions as action}
+            <article class="rounded-lg border border-zinc-200 p-4">
+              <div class="flex min-w-0 items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold uppercase tracking-normal text-zinc-500">{action.kind}</p>
+                  <h3 class="mt-1 break-words text-base font-semibold">{action.title}</h3>
+                </div>
+                <span class="shrink-0 rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
+                  {formatDateTime(action.createdAt)}
+                </span>
+              </div>
+
+              <dl class="mt-3 grid gap-2 text-sm">
+                <div>
+                  <dt class="text-zinc-500">Time</dt>
+                  <dd class="font-medium text-zinc-900">{actionTime(action)}</dd>
+                </div>
+                {#if action.location}
+                  <div>
+                    <dt class="text-zinc-500">Location</dt>
+                    <dd class="break-words font-medium text-zinc-900">{action.location}</dd>
+                  </div>
+                {/if}
+                <div>
+                  <dt class="text-zinc-500">Source</dt>
+                  <dd class="break-words text-zinc-700">{action.sourceExcerpt}</dd>
+                </div>
+              </dl>
+
+              <div class="mt-4 flex flex-wrap gap-2">
+                <button
+                  class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+                  type="button"
+                  disabled={isBusy}
+                  onclick={() => void approveAction(action.id)}
+                >
+                  Approve
+                </button>
+                <button
+                  class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                  type="button"
+                  disabled={isBusy}
+                  onclick={() => void declineAction(action.id)}
+                >
+                  Decline
+                </button>
+              </div>
+            </article>
+          {/each}
+        {/if}
+      </div>
+    </section>
+
+    <aside class="grid min-w-0 gap-4">
+      <section class="rounded-lg border border-zinc-200 bg-white">
+        <div class="border-b border-zinc-200 px-4 py-3">
+          <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Local Schedule</h2>
+        </div>
+        <div class="space-y-3 p-4">
+          {#if dashboard.schedule.length === 0}
+            <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
+              No approved items.
+            </p>
+          {:else}
+            {#each dashboard.schedule as item}
+              <article class="rounded-lg border border-zinc-200 p-3">
+                <p class="text-xs font-semibold uppercase tracking-normal text-zinc-500">{item.kind}</p>
+                <h3 class="mt-1 break-words text-sm font-semibold">{item.title}</h3>
+                <p class="mt-2 text-sm text-zinc-700">{formatDateTime(item.startAt)}</p>
+                {#if item.location}
+                  <p class="mt-1 break-words text-sm text-zinc-500">{item.location}</p>
+                {/if}
+              </article>
+            {/each}
+          {/if}
+        </div>
+      </section>
+
+      <section class="rounded-lg border border-zinc-200 bg-white">
+        <div class="border-b border-zinc-200 px-4 py-3">
+          <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Recent Sources</h2>
+        </div>
+        <div class="space-y-3 p-4">
+          {#if dashboard.recentEmails.length === 0}
+            <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
+              No source emails.
+            </p>
+          {:else}
+            {#each dashboard.recentEmails as email}
+              <article class="rounded-lg border border-zinc-200 p-3">
+                <h3 class="break-words text-sm font-semibold">{email.subject || "(No subject)"}</h3>
+                <p class="mt-1 break-words text-xs text-zinc-500">{email.sender}</p>
+                <p class="mt-2 line-clamp-3 break-words text-sm text-zinc-700">{email.sourceExcerpt}</p>
+              </article>
+            {/each}
+          {/if}
+        </div>
+      </section>
+    </aside>
   </div>
-</div>
+</main>
