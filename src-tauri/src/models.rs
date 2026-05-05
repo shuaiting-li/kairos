@@ -96,3 +96,16 @@ pub struct DashboardData {
     pub schedule: Vec<ScheduleItem>,
     pub recent_emails: Vec<SourceEmailSummary>,
 }
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSummary {
+    pub id: i64,
+    pub provider: String,
+    pub provider_account_id: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub scopes: String,
+    pub connected_at: String,
+    pub token_expires_at: Option<String>,
+}

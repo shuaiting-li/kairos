@@ -46,6 +46,20 @@ const MIGRATIONS: &[&str] = &[
         ON pending_actions(status, created_at);",
     "CREATE INDEX IF NOT EXISTS idx_schedule_items_start
         ON schedule_items(start_at);",
+    "CREATE TABLE IF NOT EXISTS accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        provider_account_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        display_name TEXT,
+        scopes TEXT NOT NULL,
+        connected_at TEXT NOT NULL DEFAULT (datetime('now')),
+        token_expires_at TEXT,
+        keychain_account TEXT NOT NULL,
+        UNIQUE(provider, provider_account_id)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_accounts_provider
+        ON accounts(provider);",
 ];
 
 pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
@@ -104,6 +118,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(row.0 >= 3);
+        assert!(row.0 >= 4);
     }
 }

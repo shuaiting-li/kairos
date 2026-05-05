@@ -4,7 +4,10 @@ use tauri::State;
 
 use crate::{
     extractor,
-    models::{DashboardData, EmailInput, PendingAction, ScheduleItem, SourceEmailSummary},
+    models::{
+        AccountSummary, DashboardData, EmailInput, PendingAction, ScheduleItem, SourceEmailSummary,
+    },
+    oauth,
     state::AppState,
 };
 
@@ -185,6 +188,24 @@ pub async fn reset_demo_data(state: State<'_, AppState>) -> Result<DashboardData
 
     tx.commit().await.map_err(|error| error.to_string())?;
     load_dashboard_data(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountSummary>, String> {
+    oauth::list_accounts(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn connect_google_account(state: State<'_, AppState>) -> Result<AccountSummary, String> {
+    oauth::connect_google_account(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn disconnect_google_account(
+    state: State<'_, AppState>,
+    account_id: i64,
+) -> Result<Vec<AccountSummary>, String> {
+    oauth::disconnect_google_account(&state.pool, account_id).await
 }
 
 async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {
