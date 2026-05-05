@@ -130,7 +130,7 @@ async fn request_google_token(
         .local_addr()
         .map_err(|error| format!("Failed to read OAuth callback listener address: {error}"))?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/google/callback");
+    let redirect_uri = format!("http://127.0.0.1:{port}");
     let client = BasicClient::new(ClientId::new(config.client_id.clone()))
         .set_auth_uri(AuthUrl::new(GOOGLE_AUTH_URL.to_string()).map_err(|error| error.to_string())?)
         .set_token_uri(
