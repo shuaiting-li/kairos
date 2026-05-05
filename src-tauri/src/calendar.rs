@@ -1,5 +1,5 @@
 pub fn init() {
-    // Calendar read/write via Google Calendar and Microsoft Graph — implemented in Stage 5
+    // Provider calendar read/write is planned after the local MVP approval loop.
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 pub fn init() {
-    // OAuth 2.0 flows for Google and Microsoft — implemented in Stage 3
+    // OAuth 2.0 flows for Google and Microsoft are planned after the local MVP.
 }
 
 #[cfg(test)]

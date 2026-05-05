@@ -1,0 +1,258 @@
+use chrono::{DateTime, Duration};
+use sqlx::SqlitePool;
+use tauri::State;
+
+use crate::{
+    extractor,
+    models::{DashboardData, EmailInput, PendingAction, ScheduleItem, SourceEmailSummary},
+    state::AppState,
+};
+
+#[tauri::command]
+pub async fn load_dashboard(state: State<'_, AppState>) -> Result<DashboardData, String> {
+    load_dashboard_data(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn analyze_email(
+    state: State<'_, AppState>,
+    input: EmailInput,
+) -> Result<Vec<PendingAction>, String> {
+    input.validate()?;
+
+    let generated_actions = extractor::extract_actions(&input);
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| error.to_string())?;
+    let source_excerpt = input
+        .normalized_body()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(220)
+        .collect::<String>();
+
+    let email_result = sqlx::query(
+        "INSERT INTO source_emails (sender, subject, body, received_at, source_excerpt)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(input.normalized_sender())
+    .bind(input.normalized_subject())
+    .bind(input.normalized_body())
+    .bind(input.received_at)
+    .bind(source_excerpt)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    let email_id = email_result.last_insert_rowid();
+    let mut action_ids = Vec::new();
+
+    for action in generated_actions {
+        let action_result = sqlx::query(
+            "INSERT INTO pending_actions (
+                email_id, kind, title, summary, start_at, end_at, deadline_at, location, source_excerpt
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(email_id)
+        .bind(action.kind)
+        .bind(action.title)
+        .bind(action.summary)
+        .bind(action.start_at)
+        .bind(action.end_at)
+        .bind(action.deadline_at)
+        .bind(action.location)
+        .bind(action.source_excerpt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+        action_ids.push(action_result.last_insert_rowid());
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    pending_actions_by_ids(&state.pool, &action_ids).await
+}
+
+#[tauri::command]
+pub async fn approve_action(
+    state: State<'_, AppState>,
+    action_id: i64,
+) -> Result<DashboardData, String> {
+    let action = pending_action_by_id(&state.pool, action_id).await?;
+
+    if action.status != "pending" {
+        return Err("Only pending actions can be approved.".to_string());
+    }
+
+    let start_at = action
+        .start_at
+        .clone()
+        .or_else(|| action.deadline_at.clone())
+        .ok_or_else(|| "Action has no schedulable date.".to_string())?;
+    let end_at = action
+        .end_at
+        .clone()
+        .or_else(|| task_end_at(&start_at))
+        .unwrap_or_else(|| start_at.clone());
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO schedule_items (
+            action_id, kind, title, start_at, end_at, location, source_excerpt
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(action.id)
+    .bind(action.kind)
+    .bind(action.title)
+    .bind(start_at)
+    .bind(end_at)
+    .bind(action.location)
+    .bind(action.source_excerpt)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let result = sqlx::query(
+        "UPDATE pending_actions
+         SET status = 'approved', approved_at = datetime('now'), updated_at = datetime('now')
+         WHERE id = ?1 AND status = 'pending'",
+    )
+    .bind(action_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    if result.rows_affected() != 1 {
+        return Err("Action was not approved.".to_string());
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    load_dashboard_data(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn decline_action(
+    state: State<'_, AppState>,
+    action_id: i64,
+) -> Result<DashboardData, String> {
+    let result = sqlx::query(
+        "UPDATE pending_actions
+         SET status = 'declined', declined_at = datetime('now'), updated_at = datetime('now')
+         WHERE id = ?1 AND status = 'pending'",
+    )
+    .bind(action_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    if result.rows_affected() != 1 {
+        return Err("Only pending actions can be declined.".to_string());
+    }
+
+    load_dashboard_data(&state.pool).await
+}
+
+#[tauri::command]
+pub async fn reset_demo_data(state: State<'_, AppState>) -> Result<DashboardData, String> {
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    sqlx::query("DELETE FROM schedule_items")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    sqlx::query("DELETE FROM pending_actions")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    sqlx::query("DELETE FROM source_emails")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    load_dashboard_data(&state.pool).await
+}
+
+async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {
+    let pending_actions = sqlx::query_as::<_, PendingAction>(
+        "SELECT
+            id, email_id, kind, title, summary, start_at, end_at, deadline_at,
+            location, source_excerpt, status, created_at
+         FROM pending_actions
+         WHERE status = 'pending'
+         ORDER BY created_at DESC, id DESC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let schedule = sqlx::query_as::<_, ScheduleItem>(
+        "SELECT id, action_id, kind, title, start_at, end_at, location, source_excerpt, created_at
+         FROM schedule_items
+         ORDER BY start_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let recent_emails = sqlx::query_as::<_, SourceEmailSummary>(
+        "SELECT id, sender, subject, source_excerpt, created_at
+         FROM source_emails
+         ORDER BY created_at DESC, id DESC
+         LIMIT 5",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    Ok(DashboardData {
+        pending_actions,
+        schedule,
+        recent_emails,
+    })
+}
+
+async fn pending_actions_by_ids(
+    pool: &SqlitePool,
+    action_ids: &[i64],
+) -> Result<Vec<PendingAction>, String> {
+    let mut actions = Vec::new();
+
+    for action_id in action_ids {
+        actions.push(pending_action_by_id(pool, *action_id).await?);
+    }
+
+    Ok(actions)
+}
+
+async fn pending_action_by_id(pool: &SqlitePool, action_id: i64) -> Result<PendingAction, String> {
+    sqlx::query_as::<_, PendingAction>(
+        "SELECT
+            id, email_id, kind, title, summary, start_at, end_at, deadline_at,
+            location, source_excerpt, status, created_at
+         FROM pending_actions
+         WHERE id = ?1",
+    )
+    .bind(action_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn task_end_at(start_at: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(start_at)
+        .ok()
+        .map(|start| (start + Duration::minutes(30)).to_rfc3339())
+}

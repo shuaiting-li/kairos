@@ -1,5 +1,5 @@
 pub fn init() {
-    // Email ingestion via Gmail API and Microsoft Graph — implemented in Stage 4
+    // Provider email ingestion is planned after the local MVP approval loop.
 }
 
 #[cfg(test)]

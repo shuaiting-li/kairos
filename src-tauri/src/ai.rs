@@ -1,5 +1,5 @@
 pub fn init() {
-    // Claude API integration for email analysis — implemented in Stage 4
+    // Claude API analysis is planned after deterministic local extraction.
 }
 
 #[cfg(test)]

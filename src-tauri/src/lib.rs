@@ -1,9 +1,13 @@
 mod ai;
 mod calendar;
+mod commands;
 mod db;
 mod email;
+mod extractor;
+mod models;
 mod oauth;
 mod scheduler;
+mod state;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -15,12 +19,18 @@ use tauri::{
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(
-            tauri_plugin_sql::Builder::default()
-                .add_migrations("sqlite:kairos.db", db::migrations())
-                .build(),
-        )
+        .invoke_handler(tauri::generate_handler![
+            commands::load_dashboard,
+            commands::analyze_email,
+            commands::approve_action,
+            commands::decline_action,
+            commands::reset_demo_data,
+        ])
         .setup(|app| {
+            let pool = tauri::async_runtime::block_on(db::connect(app.handle()))
+                .map_err(std::io::Error::other)?;
+            app.manage(state::AppState::new(pool));
+
             oauth::init();
             email::init();
             calendar::init();

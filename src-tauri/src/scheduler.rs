@@ -1,5 +1,5 @@
 pub fn init() {
-    // Background polling and task scheduling — implemented in Stage 4
+    // Background polling and advanced scheduling are planned after the local MVP.
 }
 
 #[cfg(test)]
