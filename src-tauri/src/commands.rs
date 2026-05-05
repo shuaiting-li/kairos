@@ -3,9 +3,10 @@ use sqlx::SqlitePool;
 use tauri::State;
 
 use crate::{
-    extractor,
+    email, extractor,
     models::{
-        AccountSummary, DashboardData, EmailInput, PendingAction, ScheduleItem, SourceEmailSummary,
+        AccountSummary, DashboardData, EmailInput, GmailSyncResult, PendingAction, ScheduleItem,
+        SourceEmailSummary,
     },
     oauth,
     state::AppState,
@@ -208,6 +209,14 @@ pub async fn disconnect_google_account(
     oauth::disconnect_google_account(&state.pool, account_id).await
 }
 
+#[tauri::command]
+pub async fn sync_gmail_account(
+    state: State<'_, AppState>,
+    account_id: i64,
+) -> Result<GmailSyncResult, String> {
+    email::sync_gmail_account(&state.pool, account_id).await
+}
+
 async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {
     let pending_actions = sqlx::query_as::<_, PendingAction>(
         "SELECT
@@ -237,11 +246,13 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
     .fetch_all(pool)
     .await
     .map_err(|error| error.to_string())?;
+    let provider_emails = email::recent_provider_emails(pool).await?;
 
     Ok(DashboardData {
         pending_actions,
         schedule,
         recent_emails,
+        provider_emails,
     })
 }
 

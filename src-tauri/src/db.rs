@@ -60,6 +60,21 @@ const MIGRATIONS: &[&str] = &[
     );",
     "CREATE INDEX IF NOT EXISTS idx_accounts_provider
         ON accounts(provider);",
+    "CREATE TABLE IF NOT EXISTS provider_emails (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        provider_message_id TEXT NOT NULL,
+        provider_thread_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        snippet TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        synced_at TEXT NOT NULL,
+        UNIQUE(provider, account_id, provider_message_id)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_emails_account_received
+        ON provider_emails(account_id, received_at);",
 ];
 
 pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
@@ -118,6 +133,26 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(row.0 >= 4);
+        assert!(row.0 >= 5);
+    }
+
+    #[tokio::test]
+    async fn migrations_create_provider_emails_table() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'provider_emails'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(1, row.0);
     }
 }

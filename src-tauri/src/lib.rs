@@ -28,6 +28,7 @@ pub fn run() {
             commands::list_accounts,
             commands::connect_google_account,
             commands::disconnect_google_account,
+            commands::sync_gmail_account,
         ])
         .setup(|app| {
             let pool = tauri::async_runtime::block_on(db::connect(app.handle()))

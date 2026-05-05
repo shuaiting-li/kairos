@@ -60,6 +60,21 @@ pub struct SourceEmailSummary {
 
 #[derive(Debug, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderEmailSummary {
+    pub id: i64,
+    pub account_id: i64,
+    pub provider: String,
+    pub provider_message_id: String,
+    pub provider_thread_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub snippet: String,
+    pub received_at: String,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingAction {
     pub id: i64,
     pub email_id: i64,
@@ -95,6 +110,7 @@ pub struct DashboardData {
     pub pending_actions: Vec<PendingAction>,
     pub schedule: Vec<ScheduleItem>,
     pub recent_emails: Vec<SourceEmailSummary>,
+    pub provider_emails: Vec<ProviderEmailSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -108,4 +124,13 @@ pub struct AccountSummary {
     pub scopes: String,
     pub connected_at: String,
     pub token_expires_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailSyncResult {
+    pub account_id: i64,
+    pub messages_fetched: usize,
+    pub messages_stored: usize,
+    pub synced_at: String,
 }
