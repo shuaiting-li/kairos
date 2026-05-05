@@ -9,7 +9,7 @@ Kairos is a **sidecar AI secretary** — a desktop app that runs alongside Outlo
 ## Tech Stack
 
 - **Desktop shell:** Tauri v2
-- **Backend:** Rust (tokio async runtime, reqwest for HTTP, tauri-plugin-sql for SQLite)
+- **Backend:** Rust (tokio async runtime, reqwest for HTTP, sqlx for SQLite)
 - **Frontend:** SvelteKit (Svelte 5, adapter-static SPA mode) + TypeScript (strict) + Tailwind CSS v4
 - **AI:** Claude API (Anthropic) for email parsing and scheduling intelligence
 - **Auth:** OAuth 2.0 with PKCE for Google and Microsoft, tokens in OS keychain
@@ -55,15 +55,21 @@ src-tauri/src/           Rust backend
   email.rs               Email ingestion (Gmail API, Microsoft Graph API)
   calendar.rs            Calendar read/write (Google Calendar, Microsoft Graph)
   ai.rs                  Claude API integration for email analysis
-  db.rs                  SQLite migrations (add new migrations to db::migrations())
+  commands.rs            Tauri commands for the local MVP approval loop
+  db.rs                  SQLite connection and migrations
+  extractor.rs           Deterministic local scheduling signal extraction
+  models.rs              Shared Rust DTOs for Tauri command responses
+  state.rs               Managed Tauri application state
   scheduler.rs           Background polling and task scheduling
 ```
 
-**Data flow:** Email poller (Rust) → SQLite → Claude analysis → pending actions → user approves in UI → event written to provider calendar via API.
+**Current MVP data flow:** Manual email intake (Svelte) → Tauri command → deterministic Rust extraction → SQLite pending actions → user approves in UI → local schedule item.
+
+**Planned provider data flow:** Email poller (Rust) → SQLite → Claude analysis → pending actions → user approves in UI → event written to provider calendar via API.
 
 All API calls, OAuth tokens, and database access live in Rust. The Svelte frontend only renders UI and communicates via Tauri commands/events.
 
-**Database:** SQLite via `tauri-plugin-sql`. Migrations are registered in `db::migrations()` and run automatically on app start via `tauri_plugin_sql::Builder::add_migrations("sqlite:kairos.db", ...)`.
+**Database:** SQLite via `sqlx`. The database lives in the app data directory and is opened by `db::connect()` during Tauri setup. Migrations run automatically on app start.
 
 ## Key Conventions
 
@@ -72,7 +78,7 @@ All API calls, OAuth tokens, and database access live in Rust. The Svelte fronte
 - Formatting: Biome with **tabs** (indentStyle: tab)
 - Biome covers `.ts`, `.js`, `.json` only — `.svelte` files are linted/checked by `svelte-check`
 - Package manager: pnpm (not npm/yarn)
-- SQLite via `tauri-plugin-sql` — database lives in the app data directory, not the project directory
+- SQLite via `sqlx` — database lives in the app data directory, not the project directory
 - OAuth tokens stored in OS keychain via `keyring` crate — never in SQLite or on disk
 
 ## Scope Boundaries
@@ -83,4 +89,4 @@ All API calls, OAuth tokens, and database access live in Rust. The Svelte fronte
 
 ## Implementation Status
 
-The project is in Stage 1 (scaffold). See `IMPLEMENTATION_PLAN.md` for the full 10-stage roadmap and `FEATURES.md` for the product vision.
+The project has a local MVP approval loop. Provider OAuth, email sync, calendar sync, and Claude analysis are not implemented yet. See `IMPLEMENTATION_PLAN.md` for the full roadmap and `FEATURES.md` for the product vision.

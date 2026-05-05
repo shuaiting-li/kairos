@@ -8,7 +8,7 @@ configuration, and module stubs. The checked acceptance boxes in this document
 are intentionally left blank until the corresponding work is implemented and
 verified.
 
-The first product milestone is a local MVP approval loop:
+The local MVP approval loop is implemented:
 
 1. Manually paste or enter an email-like message.
 2. Extract a scheduling-relevant event or task deterministically.

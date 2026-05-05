@@ -45,7 +45,7 @@ You never switch apps. Kairos works in the background — reading emails, extrac
 | Layer | Technology |
 |-------|-----------|
 | Desktop shell | Tauri v2 |
-| Backend | Rust (tokio, reqwest, tauri-plugin-sql/SQLite) |
+| Backend | Rust (tokio, reqwest, sqlx/SQLite) |
 | Frontend | SvelteKit (Svelte 5) + TypeScript (strict) + Tailwind CSS v4 |
 | AI | Claude API (Anthropic) |
 | Auth | OAuth 2.0 with PKCE, tokens in OS keychain |
@@ -78,11 +78,20 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 pnpm run check       # Biome + svelte-check
 pnpm vitest run      # frontend tests
+pnpm tauri build     # release binary + macOS app/DMG
 ```
 
 ## Status
 
-The project is in **Stage 1** (scaffold) of a 10-stage implementation plan. See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for the full roadmap and [FEATURES.md](FEATURES.md) for the detailed product vision.
+The project has a **local MVP approval loop**:
+
+- manually enter an email-like message
+- detect a local event or task with deterministic parsing
+- review pending actions
+- approve actions into the local schedule or decline them
+- persist all local state in SQLite
+
+Google/Microsoft OAuth, provider sync, and Claude-backed analysis are still planned. See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for the full roadmap and [FEATURES.md](FEATURES.md) for the detailed product vision.
 
 ## License
 
