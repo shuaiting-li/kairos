@@ -1,4 +1,10 @@
-use std::{env, future::Future, time::Duration as StdDuration};
+use std::{
+    collections::HashMap,
+    env,
+    future::Future,
+    sync::{Mutex, OnceLock},
+    time::Duration as StdDuration,
+};
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use keyring::{Entry, Error as KeyringError};
@@ -33,6 +39,7 @@ const GOOGLE_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/calendar.events",
 ];
+static GOOGLE_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, StoredGoogleToken>>> = OnceLock::new();
 
 pub fn init() {}
 
@@ -74,8 +81,8 @@ pub async fn connect_google_account(pool: &SqlitePool) -> Result<AccountSummary,
             provider_account_id: profile.sub,
             email: profile.email,
             display_name: normalize_optional_text(profile.name),
-            scopes: stored_token.scopes,
-            token_expires_at: Some(stored_token.expires_at),
+            scopes: stored_token.scopes.clone(),
+            token_expires_at: Some(stored_token.expires_at.clone()),
             keychain_account: keychain_account.clone(),
         },
     )
@@ -93,7 +100,7 @@ pub async fn connect_google_account(pool: &SqlitePool) -> Result<AccountSummary,
         }
     };
 
-    let _access_token = get_valid_google_access_token(pool, account.id).await?;
+    cache_google_token(&keychain_account, &stored_token)?;
 
     Ok(account)
 }
@@ -392,6 +399,8 @@ async fn disconnect_google_account_with_store<T: GoogleTokenStore>(
         return Err("Google account was not disconnected.".to_string());
     }
 
+    forget_cached_google_token(&account.keychain_account)?;
+
     list_accounts(pool).await
 }
 
@@ -407,9 +416,15 @@ where
     Fut: Future<Output = Result<StoredGoogleToken, String>>,
 {
     let account = google_account_record_by_id(pool, account_id).await?;
+    if let Some(token) = cached_valid_google_token(&account.keychain_account)? {
+        return Ok(token.access_token);
+    }
+
     let token = token_store.get(&account.keychain_account)?;
 
     if !token_expires_soon(&token.expires_at)? {
+        cache_google_token(&account.keychain_account, &token)?;
+
         return Ok(token.access_token);
     }
 
@@ -417,6 +432,7 @@ where
     let access_token = refreshed_token.access_token.clone();
 
     token_store.set(&account.keychain_account, &refreshed_token)?;
+    cache_google_token(&account.keychain_account, &refreshed_token)?;
 
     sqlx::query(
         "UPDATE accounts
@@ -508,6 +524,50 @@ fn token_expires_soon(expires_at: &str) -> Result<bool, String> {
         .with_timezone(&Utc);
 
     Ok(expires_at <= Utc::now() + TOKEN_REFRESH_WINDOW)
+}
+
+fn cached_valid_google_token(keychain_account: &str) -> Result<Option<StoredGoogleToken>, String> {
+    let token = {
+        google_token_cache()
+            .lock()
+            .map_err(|_| "Google token cache lock was poisoned.".to_string())?
+            .get(keychain_account)
+            .cloned()
+    };
+
+    let Some(token) = token else {
+        return Ok(None);
+    };
+
+    if token_expires_soon(&token.expires_at)? {
+        forget_cached_google_token(keychain_account)?;
+
+        return Ok(None);
+    }
+
+    Ok(Some(token))
+}
+
+fn cache_google_token(keychain_account: &str, token: &StoredGoogleToken) -> Result<(), String> {
+    google_token_cache()
+        .lock()
+        .map_err(|_| "Google token cache lock was poisoned.".to_string())?
+        .insert(keychain_account.to_string(), token.clone());
+
+    Ok(())
+}
+
+fn forget_cached_google_token(keychain_account: &str) -> Result<(), String> {
+    google_token_cache()
+        .lock()
+        .map_err(|_| "Google token cache lock was poisoned.".to_string())?
+        .remove(keychain_account);
+
+    Ok(())
+}
+
+fn google_token_cache() -> &'static Mutex<HashMap<String, StoredGoogleToken>> {
+    GOOGLE_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn google_scopes() -> Vec<String> {
@@ -756,6 +816,7 @@ mod tests {
         let account = upsert_google_account(&pool, test_metadata("google-sub", "a@example.com"))
             .await
             .unwrap();
+        forget_cached_google_token("google:google-sub").unwrap();
         let refreshed_expires_at = expires_at_in_seconds(3600);
         let refreshed = test_token("new-access", "new-refresh", refreshed_expires_at.clone());
         let refresh_calls = Arc::new(AtomicUsize::new(0));
@@ -790,6 +851,75 @@ mod tests {
         assert_eq!("new-access", stored.access_token);
         assert_eq!(refreshed_expires_at, row.0);
         assert_eq!(1, refresh_calls.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn valid_cached_token_skips_secure_store_read() {
+        let pool = test_pool().await;
+        let store = MemoryGoogleTokenStore::default();
+        let account =
+            upsert_google_account(&pool, test_metadata("cached-sub", "cached@example.com"))
+                .await
+                .unwrap();
+        let cached = test_token(
+            "cached-access",
+            "cached-refresh",
+            expires_at_in_seconds(3600),
+        );
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+
+        cache_google_token("google:cached-sub", &cached).unwrap();
+
+        let refresh_calls_for_closure = Arc::clone(&refresh_calls);
+        let access_token =
+            get_valid_google_access_token_with_refresh(&pool, &store, account.id, move |_| {
+                refresh_calls_for_closure.fetch_add(1, Ordering::SeqCst);
+
+                async move { Err("refresh should not run".to_string()) }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!("cached-access", access_token);
+        assert_eq!(0, refresh_calls.load(Ordering::SeqCst));
+
+        forget_cached_google_token("google:cached-sub").unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_cached_google_token() {
+        let pool = test_pool().await;
+        let store = MemoryGoogleTokenStore::default();
+        let account = upsert_google_account(
+            &pool,
+            test_metadata("disconnect-sub", "disconnect@example.com"),
+        )
+        .await
+        .unwrap();
+
+        store
+            .set(
+                "google:disconnect-sub",
+                &test_token("access", "refresh", expires_at_in_seconds(3600)),
+            )
+            .unwrap();
+        cache_google_token(
+            "google:disconnect-sub",
+            &test_token(
+                "cached-access",
+                "cached-refresh",
+                expires_at_in_seconds(3600),
+            ),
+        )
+        .unwrap();
+
+        disconnect_google_account_with_store(&pool, &store, account.id)
+            .await
+            .unwrap();
+
+        assert!(cached_valid_google_token("google:disconnect-sub")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
