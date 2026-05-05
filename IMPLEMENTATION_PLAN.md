@@ -1,5 +1,24 @@
 # AI Secretary — Implementation Plan
 
+## Current Status
+
+The repository currently contains a Stage 1 scaffold: a Tauri v2 + Svelte 5
+app shell, a placeholder SQLite migration, a system tray menu, CI workflow
+configuration, and module stubs. The checked acceptance boxes in this document
+are intentionally left blank until the corresponding work is implemented and
+verified.
+
+The first product milestone is a local MVP approval loop:
+
+1. Manually paste or enter an email-like message.
+2. Extract a scheduling-relevant event or task deterministically.
+3. Show it as a pending action with source context.
+4. Let the user approve or decline it.
+5. Persist approved actions to a local schedule.
+
+This proves the core workflow before adding Google/Microsoft OAuth, provider
+sync, and Claude-backed analysis.
+
 ## Technology Choices
 
 ### Core
@@ -124,11 +143,11 @@ window with system tray icon. CI pipeline is green.
 - GitHub Actions CI builds successfully on macOS (at minimum)
 
 **Acceptance criteria:**
-- [x] App launches on macOS with system tray icon
-- [x] Frontend renders a placeholder page
-- [x] SQLite database is created on first launch
-- [x] CI pipeline runs all checks and builds succeed
-- [x] All configs committed: tsconfig (strict), clippy (deny warnings),
+- [ ] App launches on macOS with system tray icon
+- [ ] Frontend renders a placeholder page
+- [ ] SQLite database is created on first launch
+- [ ] CI pipeline runs all checks and builds succeed
+- [ ] All configs committed: tsconfig (strict), clippy (deny warnings),
       biome, tailwind
 
 ---
@@ -159,14 +178,14 @@ stored securely. Token refresh works silently.
 - Disconnect an account → token removed from keychain, row removed from DB
 
 **Acceptance criteria:**
-- [x] Google OAuth flow works: user clicks "Connect Google" → browser
+- [ ] Google OAuth flow works: user clicks "Connect Google" → browser
       opens → consent → redirect back → account shown as connected
-- [x] Microsoft OAuth flow works: same flow
-- [x] Multiple accounts of the same provider can be connected
-- [x] Tokens are never stored in SQLite or on disk in plaintext
-- [x] Token refresh works without user interaction
-- [x] Disconnect removes all stored credentials
-- [x] Unit tests for token refresh logic and error handling
+- [ ] Microsoft OAuth flow works: same flow
+- [ ] Multiple accounts of the same provider can be connected
+- [ ] Tokens are never stored in SQLite or on disk in plaintext
+- [ ] Token refresh works without user interaction
+- [ ] Disconnect removes all stored credentials
+- [ ] Unit tests for token refresh logic and error handling
 
 ---
 
@@ -201,14 +220,14 @@ is the invisible engine.
 - Send same email to both accounts → stored once, marked as deduplicated
 
 **Acceptance criteria:**
-- [x] Gmail client fetches emails correctly (subject, body, sender, date)
-- [x] Microsoft Graph client fetches emails correctly
-- [x] Background polling runs without blocking the UI
-- [x] Incremental sync: only new emails are fetched after first run
-- [x] Cross-account deduplication works by Message-ID header matching
-- [x] Provider trait allows adding new providers without modifying core logic
-- [x] Unit tests for email parsing, deduplication, sync state tracking
-- [x] Integration tests against live APIs with test accounts
+- [ ] Gmail client fetches emails correctly (subject, body, sender, date)
+- [ ] Microsoft Graph client fetches emails correctly
+- [ ] Background polling runs without blocking the UI
+- [ ] Incremental sync: only new emails are fetched after first run
+- [ ] Cross-account deduplication works by Message-ID header matching
+- [ ] Provider trait allows adding new providers without modifying core logic
+- [ ] Unit tests for email parsing, deduplication, sync state tracking
+- [ ] Integration tests against live APIs with test accounts
 
 ---
 
@@ -241,17 +260,17 @@ new events back. Cross-calendar conflict detection works.
   timezone
 
 **Acceptance criteria:**
-- [x] Google Calendar events are read correctly (title, time, timezone,
+- [ ] Google Calendar events are read correctly (title, time, timezone,
       participants, location)
-- [x] Microsoft Calendar events are read correctly
-- [x] Events can be created on the correct provider's calendar
-- [x] Conflict detection works across providers (Google event conflicts
+- [ ] Microsoft Calendar events are read correctly
+- [ ] Events can be created on the correct provider's calendar
+- [ ] Conflict detection works across providers (Google event conflicts
       with Microsoft event)
-- [x] Timezone handling: events are stored in UTC internally, displayed in
+- [ ] Timezone handling: events are stored in UTC internally, displayed in
       user's local timezone
-- [x] Calendar sync only fetches the rolling window, not entire history
-- [x] Unit tests for conflict detection algorithm
-- [x] Integration tests: create event → verify via API → delete
+- [ ] Calendar sync only fetches the rolling window, not entire history
+- [ ] Unit tests for conflict detection algorithm
+- [ ] Integration tests: create event → verify via API → delete
 
 ---
 
@@ -287,21 +306,21 @@ deadlines, and scheduling signals. Results are stored as structured
   entire email histories)
 
 **Acceptance criteria:**
-- [x] Emails containing meeting proposals produce `DetectedEvent` with
+- [ ] Emails containing meeting proposals produce `DetectedEvent` with
       correct fields
-- [x] Emails containing tasks/deadlines produce `DetectedTask` with
+- [ ] Emails containing tasks/deadlines produce `DetectedTask` with
       correct deadline and estimated duration
-- [x] Non-scheduling emails (newsletters, notifications, ads) are filtered
+- [ ] Non-scheduling emails (newsletters, notifications, ads) are filtered
       without calling Claude (or with a cheap Haiku classification call)
-- [x] Structured output is validated — malformed Claude responses are
+- [ ] Structured output is validated — malformed Claude responses are
       handled gracefully (retry or skip, never crash)
-- [x] Thread context: a reply "Tuesday works" is linked to the original
+- [ ] Thread context: a reply "Tuesday works" is linked to the original
       email proposing Tuesday
-- [x] Cost control: average cost per email processed is <$0.01 for Haiku
+- [ ] Cost control: average cost per email processed is <$0.01 for Haiku
       classification, <$0.05 for Sonnet analysis
-- [x] Unit tests with fixture emails covering: meeting proposals, task
+- [ ] Unit tests with fixture emails covering: meeting proposals, task
       assignments, deadline mentions, false positives
-- [x] Pending actions are stored in SQLite with source email reference
+- [ ] Pending actions are stored in SQLite with source email reference
 
 ---
 
@@ -339,17 +358,17 @@ when new actions need attention.
 - Schedule overview shows events from all connected calendars
 
 **Acceptance criteria:**
-- [x] Pending actions are displayed with source context (email snippet,
+- [ ] Pending actions are displayed with source context (email snippet,
       sender, detected fields)
-- [x] Approve writes to the correct provider's calendar within 2 seconds
-- [x] Decline dismisses without side effects
-- [x] Edit-before-approve allows changing time, title, calendar, duration
-- [x] System tray shows pending action count
-- [x] Native OS notification fires for new pending actions
-- [x] Schedule overview renders events from all providers, correctly
+- [ ] Approve writes to the correct provider's calendar within 2 seconds
+- [ ] Decline dismisses without side effects
+- [ ] Edit-before-approve allows changing time, title, calendar, duration
+- [ ] System tray shows pending action count
+- [ ] Native OS notification fires for new pending actions
+- [ ] Schedule overview renders events from all providers, correctly
       colour-coded by account
-- [x] UI is responsive — no hang or freeze during API calls (all async)
-- [x] E2E test: email → detection → notification → approve → event created
+- [ ] UI is responsive — no hang or freeze during API calls (all async)
+- [ ] E2E test: email → detection → notification → approve → event created
 
 ---
 
@@ -386,18 +405,18 @@ time, warn about overloaded days, and produce daily briefings.
   accurate summary
 
 **Acceptance criteria:**
-- [x] Time slot suggestions avoid all conflicts across all calendars
-- [x] Suggestions respect user preference configuration (working hours,
+- [ ] Time slot suggestions avoid all conflicts across all calendars
+- [ ] Suggestions respect user preference configuration (working hours,
       meeting-free days, deep-work windows)
-- [x] Buffer time is applied: no suggestion starts immediately after an
+- [ ] Buffer time is applied: no suggestion starts immediately after an
       existing meeting
-- [x] At least 3 candidate slots are offered, ranked by suitability
-- [x] Overload warning triggers when daily meeting load exceeds user's
+- [ ] At least 3 candidate slots are offered, ranked by suitability
+- [ ] Overload warning triggers when daily meeting load exceeds user's
       configured threshold
-- [x] Daily briefing is accurate: correct event count, correct conflict
+- [ ] Daily briefing is accurate: correct event count, correct conflict
       detection, correct deadline surfacing
-- [x] Unit tests for the scheduling algorithm with various calendar states
-- [x] Focus time blocks are not overridden by suggestions
+- [ ] Unit tests for the scheduling algorithm with various calendar states
+- [ ] Focus time blocks are not overridden by suggestions
 
 ---
 
@@ -437,16 +456,16 @@ rules, and the app learns from their behaviour over time.
   for similar tasks defaults to 30min
 
 **Acceptance criteria:**
-- [x] All preference fields are persisted across app restarts
-- [x] Rules engine supports: sender matching, subject matching, account
+- [ ] All preference fields are persisted across app restarts
+- [ ] Rules engine supports: sender matching, subject matching, account
       matching, keyword matching, with actions: auto-approve, auto-decline,
       route to specific calendar, override duration
-- [x] Behavioural adaptation is measurable: before/after comparison of
+- [ ] Behavioural adaptation is measurable: before/after comparison of
       suggestion accuracy over 20+ interactions
-- [x] User can reset learned preferences to defaults
-- [x] Settings UI validates input (e.g., working hours end > start)
-- [x] Unit tests for rules engine matching logic
-- [x] Integration test: set preference → trigger relevant email → verify
+- [ ] User can reset learned preferences to defaults
+- [ ] Settings UI validates input (e.g., working hours end > start)
+- [ ] Unit tests for rules engine matching logic
+- [ ] Integration test: set preference → trigger relevant email → verify
       suggestion respects preference
 
 ---
@@ -475,17 +494,17 @@ attachments (PDFs, documents) and surfaces them as pending actions.
 - Email with no scheduling-relevant attachment content → no false positives
 
 **Acceptance criteria:**
-- [x] PDF text extraction works for standard (non-scanned) PDFs
-- [x] DOCX text extraction works
-- [x] Dates/deadlines mentioned in attachments are detected with >80%
+- [ ] PDF text extraction works for standard (non-scanned) PDFs
+- [ ] DOCX text extraction works
+- [ ] Dates/deadlines mentioned in attachments are detected with >80%
       accuracy on test corpus
-- [x] Attachments >25MB are skipped gracefully
-- [x] Non-text attachments (images, videos) are skipped
-- [x] Pending actions from attachments include a reference to the source
+- [ ] Attachments >25MB are skipped gracefully
+- [ ] Non-text attachments (images, videos) are skipped
+- [ ] Pending actions from attachments include a reference to the source
       document and email
-- [x] Cost control: attachment text is truncated to a reasonable limit
+- [ ] Cost control: attachment text is truncated to a reasonable limit
       before sending to Claude
-- [x] Unit tests with sample PDFs/DOCXs containing various date formats
+- [ ] Unit tests with sample PDFs/DOCXs containing various date formats
 
 ---
 
@@ -529,16 +548,16 @@ optionally Windows). Auto-update works. The experience is polished.
   schedule, queues actions for later)
 
 **Acceptance criteria:**
-- [x] macOS `.dmg` installs and runs on a clean machine (no dev tools
+- [ ] macOS `.dmg` installs and runs on a clean machine (no dev tools
       required)
-- [x] App is code-signed and notarised (no Gatekeeper warnings)
-- [x] Auto-update downloads and installs new versions
-- [x] Auto-start on login works
-- [x] Onboarding flow guides new users through setup in <2 minutes
-- [x] Idle memory <50MB, startup <2 seconds
-- [x] Graceful offline behaviour: cached data shown, actions queued
-- [x] No crashes in 48-hour continuous run test
-- [x] E2E smoke test: fresh install → connect accounts → receive email →
+- [ ] App is code-signed and notarised (no Gatekeeper warnings)
+- [ ] Auto-update downloads and installs new versions
+- [ ] Auto-start on login works
+- [ ] Onboarding flow guides new users through setup in <2 minutes
+- [ ] Idle memory <50MB, startup <2 seconds
+- [ ] Graceful offline behaviour: cached data shown, actions queued
+- [ ] No crashes in 48-hour continuous run test
+- [ ] E2E smoke test: fresh install → connect accounts → receive email →
       approve event → verify on calendar
 
 ---
