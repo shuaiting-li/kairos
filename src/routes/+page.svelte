@@ -37,10 +37,24 @@
     createdAt: string;
   };
 
+  type ProviderEmailSummary = {
+    id: number;
+    accountId: number;
+    provider: "google";
+    providerMessageId: string;
+    providerThreadId: string;
+    sender: string;
+    subject: string;
+    snippet: string;
+    receivedAt: string;
+    syncedAt: string;
+  };
+
   type DashboardData = {
     pendingActions: PendingAction[];
     schedule: ScheduleItem[];
     recentEmails: SourceEmailSummary[];
+    providerEmails: ProviderEmailSummary[];
   };
 
   type AccountSummary = {
@@ -54,10 +68,18 @@
     tokenExpiresAt: string | null;
   };
 
+  type GmailSyncResult = {
+    accountId: number;
+    messagesFetched: number;
+    messagesStored: number;
+    syncedAt: string;
+  };
+
   let dashboard = $state<DashboardData>({
     pendingActions: [],
     schedule: [],
     recentEmails: [],
+    providerEmails: [],
   });
   let accounts = $state<AccountSummary[]>([]);
   let googleAccounts = $derived(accounts.filter((account) => account.provider === "google"));
@@ -66,6 +88,7 @@
   let body = $state("Let's meet Thursday 3pm at Costa Coffee on Strand.");
   let isBusy = $state(false);
   let isAccountBusy = $state(false);
+  let syncingAccountId = $state<number | null>(null);
   let errorMessage = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
@@ -195,6 +218,23 @@
     }
   }
 
+  async function syncGmail(accountId: number) {
+    syncingAccountId = accountId;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      const result = await invoke<GmailSyncResult>("sync_gmail_account", { accountId });
+
+      await refresh();
+      notice = `Synced ${result.messagesStored} Gmail messages.`;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      syncingAccountId = null;
+    }
+  }
+
   function loadDeadlineSample() {
     sender = "maya@example.com";
     subject = "Budget review";
@@ -283,7 +323,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy}
+          disabled={isBusy || syncingAccountId !== null}
           onclick={refresh}
         >
           Refresh
@@ -291,7 +331,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy}
+          disabled={isBusy || syncingAccountId !== null}
           onclick={resetDemoData}
         >
           Clear
@@ -439,7 +479,7 @@
             <button
               class="w-full rounded-md bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
               type="button"
-              disabled={isAccountBusy}
+              disabled={isAccountBusy || syncingAccountId !== null}
               onclick={() => void connectGoogle()}
             >
               {isAccountBusy ? "Connecting" : "Connect Google"}
@@ -473,10 +513,18 @@
                 <button
                   class="mt-3 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                   type="button"
-                  disabled={isAccountBusy}
+                  disabled={isAccountBusy || syncingAccountId !== null}
                   onclick={() => void disconnectGoogle(account.id)}
                 >
                   Disconnect
+                </button>
+                <button
+                  class="ml-2 mt-3 rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+                  type="button"
+                  disabled={isAccountBusy || syncingAccountId !== null}
+                  onclick={() => void syncGmail(account.id)}
+                >
+                  {syncingAccountId === account.id ? "Syncing" : "Sync Gmail"}
                 </button>
               </article>
             {/each}
@@ -523,6 +571,31 @@
                 <h3 class="break-words text-sm font-semibold">{email.subject || "(No subject)"}</h3>
                 <p class="mt-1 break-words text-xs text-zinc-500">{email.sender}</p>
                 <p class="mt-2 line-clamp-3 break-words text-sm text-zinc-700">{email.sourceExcerpt}</p>
+              </article>
+            {/each}
+          {/if}
+        </div>
+      </section>
+
+      <section class="rounded-lg border border-zinc-200 bg-white">
+        <div class="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
+          <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Synced Gmail</h2>
+          <span class="rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
+            {dashboard.providerEmails.length}
+          </span>
+        </div>
+        <div class="space-y-3 p-4">
+          {#if dashboard.providerEmails.length === 0}
+            <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
+              No synced Gmail.
+            </p>
+          {:else}
+            {#each dashboard.providerEmails as email}
+              <article class="rounded-lg border border-zinc-200 p-3">
+                <h3 class="break-words text-sm font-semibold">{email.subject || "(No subject)"}</h3>
+                <p class="mt-1 break-words text-xs text-zinc-500">{email.sender || "Unknown sender"}</p>
+                <p class="mt-1 text-xs text-zinc-500">{formatDateTime(email.receivedAt)}</p>
+                <p class="mt-2 line-clamp-3 break-words text-sm text-zinc-700">{email.snippet}</p>
               </article>
             {/each}
           {/if}
