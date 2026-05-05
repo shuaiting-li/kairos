@@ -4,8 +4,8 @@ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use keyring::{Entry, Error as KeyringError};
 use oauth2::{
     basic::{BasicClient, BasicTokenResponse},
-    reqwest as oauth_reqwest, AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge,
-    RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
+    reqwest as oauth_reqwest, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    PkceCodeChallenge, RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
@@ -19,6 +19,7 @@ use url::Url;
 use crate::models::AccountSummary;
 
 const GOOGLE_CLIENT_ID_ENV: &str = "KAIROS_GOOGLE_CLIENT_ID";
+const GOOGLE_CLIENT_SECRET_ENV: &str = "KAIROS_GOOGLE_CLIENT_SECRET";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
@@ -131,7 +132,7 @@ async fn request_google_token(
         .map_err(|error| format!("Failed to read OAuth callback listener address: {error}"))?
         .port();
     let redirect_uri = format!("http://127.0.0.1:{port}");
-    let client = BasicClient::new(ClientId::new(config.client_id.clone()))
+    let client = google_oauth_client(config)
         .set_auth_uri(AuthUrl::new(GOOGLE_AUTH_URL.to_string()).map_err(|error| error.to_string())?)
         .set_token_uri(
             TokenUrl::new(GOOGLE_TOKEN_URL.to_string()).map_err(|error| error.to_string())?,
@@ -289,7 +290,7 @@ async fn refresh_google_token(
     http_client: &oauth_reqwest::Client,
     token: StoredGoogleToken,
 ) -> Result<StoredGoogleToken, String> {
-    let client = BasicClient::new(ClientId::new(config.client_id.clone())).set_token_uri(
+    let client = google_oauth_client(config).set_token_uri(
         TokenUrl::new(GOOGLE_TOKEN_URL.to_string()).map_err(|error| error.to_string())?,
     );
     let token_response = client
@@ -537,20 +538,43 @@ fn oauth_http_client() -> Result<oauth_reqwest::Client, String> {
         .map_err(|error| format!("Failed to build OAuth HTTP client: {error}"))
 }
 
+fn google_oauth_client(config: &GoogleOauthConfig) -> BasicClient {
+    let client = BasicClient::new(ClientId::new(config.client_id.clone()));
+
+    if let Some(client_secret) = &config.client_secret {
+        client.set_client_secret(ClientSecret::new(client_secret.clone()))
+    } else {
+        client
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GoogleOauthConfig {
     client_id: String,
+    client_secret: Option<String>,
 }
 
 impl GoogleOauthConfig {
     fn from_env() -> Result<Self, String> {
-        match env::var(GOOGLE_CLIENT_ID_ENV) {
+        let client_id = match env::var(GOOGLE_CLIENT_ID_ENV) {
             Ok(client_id) => Self::from_optional_client_id(Some(client_id)),
             Err(env::VarError::NotPresent) => Self::from_optional_client_id(None),
             Err(env::VarError::NotUnicode(_)) => {
                 Err(format!("{GOOGLE_CLIENT_ID_ENV} must be valid Unicode."))
             }
-        }
+        }?;
+        let client_secret = match env::var(GOOGLE_CLIENT_SECRET_ENV) {
+            Ok(client_secret) => normalize_secret_env_value(client_secret),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(format!("{GOOGLE_CLIENT_SECRET_ENV} must be valid Unicode."));
+            }
+        };
+
+        Ok(Self {
+            client_id: client_id.client_id,
+            client_secret,
+        })
     }
 
     fn from_optional_client_id(client_id: Option<String>) -> Result<Self, String> {
@@ -562,7 +586,20 @@ impl GoogleOauthConfig {
             ));
         }
 
-        Ok(Self { client_id })
+        Ok(Self {
+            client_id,
+            client_secret: None,
+        })
+    }
+}
+
+fn normalize_secret_env_value(value: String) -> Option<String> {
+    let value = value.trim().to_string();
+
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
     }
 }
 
