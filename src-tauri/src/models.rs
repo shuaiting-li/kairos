@@ -126,10 +126,19 @@ pub struct AccountSummary {
     pub token_expires_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GmailSyncScope {
+    #[default]
+    Inbox,
+    AllEmail,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GmailSyncResult {
     pub account_id: i64,
+    pub scope: GmailSyncScope,
     pub messages_fetched: usize,
     pub messages_stored: usize,
     pub synced_at: String,

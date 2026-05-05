@@ -3,7 +3,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::{
-    models::{GmailSyncResult, ProviderEmailSummary},
+    models::{GmailSyncResult, GmailSyncScope, ProviderEmailSummary},
     oauth,
 };
 
@@ -15,13 +15,15 @@ pub fn init() {}
 pub async fn sync_gmail_account(
     pool: &SqlitePool,
     account_id: i64,
+    scope: Option<GmailSyncScope>,
 ) -> Result<GmailSyncResult, String> {
     ensure_google_account(pool, account_id).await?;
 
     let access_token = oauth::get_valid_google_access_token(pool, account_id).await?;
     let http_client = reqwest::Client::new();
+    let scope = scope.unwrap_or_default();
 
-    sync_gmail_account_with_client(pool, &http_client, account_id, &access_token).await
+    sync_gmail_account_with_client(pool, &http_client, account_id, &access_token, scope).await
 }
 
 pub async fn recent_provider_emails(
@@ -45,8 +47,9 @@ async fn sync_gmail_account_with_client(
     http_client: &reqwest::Client,
     account_id: i64,
     access_token: &str,
+    scope: GmailSyncScope,
 ) -> Result<GmailSyncResult, String> {
-    let message_ids = fetch_recent_gmail_message_ids(http_client, access_token).await?;
+    let message_ids = fetch_recent_gmail_message_ids(http_client, access_token, scope).await?;
     let synced_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut messages_stored = 0;
 
@@ -60,6 +63,7 @@ async fn sync_gmail_account_with_client(
 
     Ok(GmailSyncResult {
         account_id,
+        scope,
         messages_fetched: message_ids.len(),
         messages_stored,
         synced_at,
@@ -87,11 +91,12 @@ async fn ensure_google_account(pool: &SqlitePool, account_id: i64) -> Result<(),
 async fn fetch_recent_gmail_message_ids(
     http_client: &reqwest::Client,
     access_token: &str,
+    scope: GmailSyncScope,
 ) -> Result<Vec<String>, String> {
     let response = http_client
         .get(GMAIL_MESSAGES_URL)
         .bearer_auth(access_token)
-        .query(&[("labelIds", "INBOX"), ("maxResults", GMAIL_SYNC_LIMIT)])
+        .query(&gmail_list_query(scope))
         .send()
         .await
         .map_err(|error| format!("Failed to fetch Gmail message list: {error}"))?
@@ -107,6 +112,16 @@ async fn fetch_recent_gmail_message_ids(
         .into_iter()
         .map(|message| message.id)
         .collect())
+}
+
+fn gmail_list_query(scope: GmailSyncScope) -> Vec<(&'static str, &'static str)> {
+    let mut query = vec![("maxResults", GMAIL_SYNC_LIMIT)];
+
+    if scope == GmailSyncScope::Inbox {
+        query.push(("labelIds", "INBOX"));
+    }
+
+    query
 }
 
 async fn fetch_gmail_message(
@@ -355,15 +370,32 @@ mod tests {
     #[tokio::test]
     async fn sync_returns_clear_error_for_missing_account() {
         let pool = test_pool().await;
-        let error = sync_gmail_account(&pool, 999).await.unwrap_err();
+        let error = sync_gmail_account(&pool, 999, None).await.unwrap_err();
 
         assert_eq!("Google account not found.", error);
+    }
+
+    #[test]
+    fn gmail_sync_scope_defaults_to_inbox_query() {
+        let query = gmail_list_query(GmailSyncScope::default());
+
+        assert!(query.contains(&("maxResults", GMAIL_SYNC_LIMIT)));
+        assert!(query.contains(&("labelIds", "INBOX")));
+    }
+
+    #[test]
+    fn gmail_all_email_query_omits_inbox_label_filter() {
+        let query = gmail_list_query(GmailSyncScope::AllEmail);
+
+        assert!(query.contains(&("maxResults", GMAIL_SYNC_LIMIT)));
+        assert!(!query.iter().any(|(key, _)| *key == "labelIds"));
     }
 
     #[test]
     fn gmail_command_response_structs_do_not_expose_tokens() {
         let result = GmailSyncResult {
             account_id: 1,
+            scope: GmailSyncScope::Inbox,
             messages_fetched: 1,
             messages_stored: 1,
             synced_at: "2026-05-05T18:00:00Z".to_string(),

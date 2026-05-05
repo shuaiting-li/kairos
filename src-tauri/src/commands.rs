@@ -5,8 +5,8 @@ use tauri::State;
 use crate::{
     email, extractor,
     models::{
-        AccountSummary, DashboardData, EmailInput, GmailSyncResult, PendingAction, ScheduleItem,
-        SourceEmailSummary,
+        AccountSummary, DashboardData, EmailInput, GmailSyncResult, GmailSyncScope, PendingAction,
+        ScheduleItem, SourceEmailSummary,
     },
     oauth,
     state::AppState,
@@ -213,8 +213,9 @@ pub async fn disconnect_google_account(
 pub async fn sync_gmail_account(
     state: State<'_, AppState>,
     account_id: i64,
+    scope: Option<GmailSyncScope>,
 ) -> Result<GmailSyncResult, String> {
-    email::sync_gmail_account(&state.pool, account_id).await
+    email::sync_gmail_account(&state.pool, account_id, scope).await
 }
 
 async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {

@@ -68,8 +68,11 @@
     tokenExpiresAt: string | null;
   };
 
+  type GmailSyncScope = "inbox" | "allEmail";
+
   type GmailSyncResult = {
     accountId: number;
+    scope: GmailSyncScope;
     messagesFetched: number;
     messagesStored: number;
     syncedAt: string;
@@ -89,6 +92,7 @@
   let isBusy = $state(false);
   let isAccountBusy = $state(false);
   let syncingAccountId = $state<number | null>(null);
+  let gmailSyncScope = $state<GmailSyncScope>("inbox");
   let errorMessage = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
@@ -224,10 +228,13 @@
     notice = null;
 
     try {
-      const result = await invoke<GmailSyncResult>("sync_gmail_account", { accountId });
+      const result = await invoke<GmailSyncResult>("sync_gmail_account", {
+        accountId,
+        scope: gmailSyncScope,
+      });
 
       await refresh();
-      notice = `Synced ${result.messagesStored} Gmail messages.`;
+      notice = `Synced ${result.messagesStored} Gmail messages from ${gmailSyncScopeLabel(result.scope)}.`;
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
@@ -305,6 +312,19 @@
     }
 
     return labels.length > 0 ? labels.join(", ") : "No scopes recorded";
+  }
+
+  function gmailSyncScopeLabel(scope: GmailSyncScope) {
+    return scope === "allEmail" ? "All email" : "Inbox";
+  }
+
+  function syncScopeButtonClass(scope: GmailSyncScope) {
+    const base =
+      "rounded px-2 py-1.5 text-sm font-medium transition disabled:opacity-50";
+
+    return gmailSyncScope === scope
+      ? `${base} bg-zinc-950 text-white`
+      : `${base} text-zinc-600 hover:bg-zinc-100`;
   }
 </script>
 
@@ -510,22 +530,48 @@
                   </div>
                 </dl>
 
-                <button
-                  class="mt-3 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
-                  type="button"
-                  disabled={isAccountBusy || syncingAccountId !== null}
-                  onclick={() => void disconnectGoogle(account.id)}
-                >
-                  Disconnect
-                </button>
-                <button
-                  class="ml-2 mt-3 rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
-                  type="button"
-                  disabled={isAccountBusy || syncingAccountId !== null}
-                  onclick={() => void syncGmail(account.id)}
-                >
-                  {syncingAccountId === account.id ? "Syncing" : "Sync Gmail"}
-                </button>
+                <div class="mt-3">
+                  <p class="mb-2 text-xs font-medium uppercase tracking-normal text-zinc-500">Sync Source</p>
+                  <div class="grid grid-cols-2 rounded-md border border-zinc-200 bg-zinc-50 p-1">
+                    <button
+                      class={syncScopeButtonClass("inbox")}
+                      type="button"
+                      aria-pressed={gmailSyncScope === "inbox"}
+                      disabled={isAccountBusy || syncingAccountId !== null}
+                      onclick={() => (gmailSyncScope = "inbox")}
+                    >
+                      Inbox
+                    </button>
+                    <button
+                      class={syncScopeButtonClass("allEmail")}
+                      type="button"
+                      aria-pressed={gmailSyncScope === "allEmail"}
+                      disabled={isAccountBusy || syncingAccountId !== null}
+                      onclick={() => (gmailSyncScope = "allEmail")}
+                    >
+                      All email
+                    </button>
+                  </div>
+                </div>
+
+                <div class="mt-3 flex flex-wrap gap-2">
+                  <button
+                    class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                    type="button"
+                    disabled={isAccountBusy || syncingAccountId !== null}
+                    onclick={() => void disconnectGoogle(account.id)}
+                  >
+                    Disconnect
+                  </button>
+                  <button
+                    class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+                    type="button"
+                    disabled={isAccountBusy || syncingAccountId !== null}
+                    onclick={() => void syncGmail(account.id)}
+                  >
+                    {syncingAccountId === account.id ? "Syncing" : "Sync Gmail"}
+                  </button>
+                </div>
               </article>
             {/each}
           {/if}
