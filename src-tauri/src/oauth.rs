@@ -32,12 +32,16 @@ const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/useri
 const GOOGLE_KEYCHAIN_SERVICE: &str = "com.shuaiting.kairos.oauth.google";
 const OAUTH_CALLBACK_TIMEOUT: StdDuration = StdDuration::from_secs(180);
 const TOKEN_REFRESH_WINDOW: ChronoDuration = ChronoDuration::seconds(60);
+pub const GOOGLE_CALENDAR_LIST_SCOPE: &str =
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+pub const GOOGLE_CALENDAR_EVENTS_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events";
 const GOOGLE_SCOPES: &[&str] = &[
     "openid",
     "email",
     "profile",
     "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/calendar.events",
+    GOOGLE_CALENDAR_LIST_SCOPE,
+    GOOGLE_CALENDAR_EVENTS_SCOPE,
 ];
 static GOOGLE_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, StoredGoogleToken>>> = OnceLock::new();
 

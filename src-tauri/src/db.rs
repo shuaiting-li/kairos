@@ -1,6 +1,6 @@
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    SqlitePool,
+    Row, SqlitePool,
 };
 use tauri::{AppHandle, Manager};
 
@@ -75,6 +75,42 @@ const MIGRATIONS: &[&str] = &[
     );",
     "CREATE INDEX IF NOT EXISTS idx_provider_emails_account_received
         ON provider_emails(account_id, received_at);",
+    "CREATE TABLE IF NOT EXISTS provider_calendars (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        provider_calendar_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        time_zone TEXT,
+        access_role TEXT NOT NULL,
+        primary_calendar INTEGER NOT NULL DEFAULT 0,
+        synced_at TEXT NOT NULL,
+        UNIQUE(provider, account_id, provider_calendar_id)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_calendars_account
+        ON provider_calendars(account_id);",
+    "CREATE TABLE IF NOT EXISTS provider_calendar_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        provider_calendar_id TEXT NOT NULL,
+        provider_event_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        transparency TEXT,
+        summary TEXT NOT NULL,
+        location TEXT,
+        start_at TEXT NOT NULL,
+        end_at TEXT NOT NULL,
+        all_day INTEGER NOT NULL DEFAULT 0,
+        time_zone TEXT,
+        updated_at TEXT,
+        synced_at TEXT NOT NULL,
+        UNIQUE(provider, account_id, provider_calendar_id, provider_event_id)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_calendar_events_account_start
+        ON provider_calendar_events(account_id, start_at);",
+    "CREATE INDEX IF NOT EXISTS idx_provider_calendar_events_calendar_start
+        ON provider_calendar_events(account_id, provider_calendar_id, start_at);",
 ];
 
 pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
@@ -104,6 +140,66 @@ pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     for migration in MIGRATIONS {
         sqlx::query(migration)
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    ensure_schedule_item_provider_columns(pool).await?;
+
+    Ok(())
+}
+
+async fn ensure_schedule_item_provider_columns(pool: &SqlitePool) -> Result<(), String> {
+    ensure_column(
+        pool,
+        "provider",
+        "ALTER TABLE schedule_items ADD COLUMN provider TEXT CHECK (provider IS NULL OR provider IN ('google'))",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_account_id",
+        "ALTER TABLE schedule_items ADD COLUMN provider_account_id INTEGER",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_calendar_id",
+        "ALTER TABLE schedule_items ADD COLUMN provider_calendar_id TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_event_id",
+        "ALTER TABLE schedule_items ADD COLUMN provider_event_id TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_event_link",
+        "ALTER TABLE schedule_items ADD COLUMN provider_event_link TEXT",
+    )
+    .await
+}
+
+async fn ensure_column(
+    pool: &SqlitePool,
+    column_name: &str,
+    alter_sql: &str,
+) -> Result<(), String> {
+    let rows = sqlx::query("PRAGMA table_info(schedule_items)")
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let exists = rows.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .map(|name| name == column_name)
+            .unwrap_or(false)
+    });
+
+    if !exists {
+        sqlx::query(alter_sql)
             .execute(pool)
             .await
             .map_err(|error| error.to_string())?;
@@ -154,5 +250,39 @@ mod tests {
         .unwrap();
 
         assert_eq!(1, row.0);
+    }
+
+    #[tokio::test]
+    async fn migrations_create_calendar_tables_and_schedule_provider_columns() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let calendar_tables: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM sqlite_master
+             WHERE type = 'table'
+                AND name IN ('provider_calendars', 'provider_calendar_events')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let provider_columns = sqlx::query("PRAGMA table_info(schedule_items)")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect::<Vec<_>>();
+
+        assert_eq!(2, calendar_tables.0);
+        assert!(provider_columns.contains(&"provider".to_string()));
+        assert!(provider_columns.contains(&"provider_account_id".to_string()));
+        assert!(provider_columns.contains(&"provider_calendar_id".to_string()));
+        assert!(provider_columns.contains(&"provider_event_id".to_string()));
     }
 }

@@ -3,10 +3,11 @@ use sqlx::SqlitePool;
 use tauri::State;
 
 use crate::{
-    email, extractor,
+    calendar, email, extractor,
     models::{
-        AccountSummary, DashboardData, EmailInput, GmailSyncResult, GmailSyncScope, PendingAction,
-        ScheduleItem, SourceEmailSummary,
+        AccountSummary, CalendarConflict, CalendarSyncResult, CalendarTarget, DashboardData,
+        EmailInput, GmailSyncResult, GmailSyncScope, PendingAction, ScheduleItem,
+        SourceEmailSummary,
     },
     oauth,
     state::AppState,
@@ -85,6 +86,7 @@ pub async fn analyze_email(
 pub async fn approve_action(
     state: State<'_, AppState>,
     action_id: i64,
+    calendar_target: Option<CalendarTarget>,
 ) -> Result<DashboardData, String> {
     let action = pending_action_by_id(&state.pool, action_id).await?;
 
@@ -102,6 +104,23 @@ pub async fn approve_action(
         .clone()
         .or_else(|| task_end_at(&start_at))
         .unwrap_or_else(|| start_at.clone());
+    let provider_event = if action.kind == "event" {
+        match calendar_target {
+            Some(target) => Some(
+                calendar::create_google_calendar_event_for_action(
+                    &state.pool,
+                    &action,
+                    &start_at,
+                    &end_at,
+                    target,
+                )
+                .await?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let mut tx = state
         .pool
@@ -111,17 +130,50 @@ pub async fn approve_action(
 
     sqlx::query(
         "INSERT INTO schedule_items (
-            action_id, kind, title, start_at, end_at, location, source_excerpt
+            action_id, kind, title, start_at, end_at, location, source_excerpt,
+            provider, provider_account_id, provider_calendar_id, provider_event_id,
+            provider_event_link
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ON CONFLICT(action_id)
+        DO UPDATE SET
+            kind = excluded.kind,
+            title = excluded.title,
+            start_at = excluded.start_at,
+            end_at = excluded.end_at,
+            location = excluded.location,
+            source_excerpt = excluded.source_excerpt,
+            provider = excluded.provider,
+            provider_account_id = excluded.provider_account_id,
+            provider_calendar_id = excluded.provider_calendar_id,
+            provider_event_id = excluded.provider_event_id,
+            provider_event_link = excluded.provider_event_link",
     )
     .bind(action.id)
-    .bind(action.kind)
-    .bind(action.title)
-    .bind(start_at)
-    .bind(end_at)
-    .bind(action.location)
-    .bind(action.source_excerpt)
+    .bind(&action.kind)
+    .bind(&action.title)
+    .bind(&start_at)
+    .bind(&end_at)
+    .bind(&action.location)
+    .bind(&action.source_excerpt)
+    .bind(provider_event.as_ref().map(|_| "google"))
+    .bind(provider_event.as_ref().map(|event| event.account_id))
+    .bind(
+        provider_event
+            .as_ref()
+            .map(|event| event.provider_calendar_id.as_str()),
+    )
+    .bind(
+        provider_event
+            .as_ref()
+            .map(|event| event.provider_event_id.as_str()),
+    )
+    .bind(provider_event.as_ref().and_then(|event| {
+        event
+            .provider_event_link
+            .as_ref()
+            .map(std::string::String::as_str)
+    }))
     .execute(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
@@ -218,6 +270,23 @@ pub async fn sync_gmail_account(
     email::sync_gmail_account(&state.pool, account_id, scope).await
 }
 
+#[tauri::command]
+pub async fn sync_google_calendars(
+    state: State<'_, AppState>,
+    account_id: i64,
+) -> Result<CalendarSyncResult, String> {
+    calendar::sync_google_calendars(&state.pool, account_id).await
+}
+
+#[tauri::command]
+pub async fn check_calendar_conflicts(
+    state: State<'_, AppState>,
+    start_at: String,
+    end_at: String,
+) -> Result<Vec<CalendarConflict>, String> {
+    calendar::check_calendar_conflicts(&state.pool, &start_at, &end_at).await
+}
+
 async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {
     let pending_actions = sqlx::query_as::<_, PendingAction>(
         "SELECT
@@ -231,7 +300,10 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
     .await
     .map_err(|error| error.to_string())?;
     let schedule = sqlx::query_as::<_, ScheduleItem>(
-        "SELECT id, action_id, kind, title, start_at, end_at, location, source_excerpt, created_at
+        "SELECT
+            id, action_id, kind, title, start_at, end_at, location, source_excerpt,
+            created_at, provider, provider_account_id, provider_calendar_id,
+            provider_event_id, provider_event_link
          FROM schedule_items
          ORDER BY start_at ASC, id ASC",
     )
@@ -248,12 +320,16 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
     .await
     .map_err(|error| error.to_string())?;
     let provider_emails = email::recent_provider_emails(pool).await?;
+    let provider_calendars = calendar::provider_calendars(pool).await?;
+    let provider_calendar_events = calendar::recent_provider_calendar_events(pool).await?;
 
     Ok(DashboardData {
         pending_actions,
         schedule,
         recent_emails,
         provider_emails,
+        provider_calendars,
+        provider_calendar_events,
     })
 }
 

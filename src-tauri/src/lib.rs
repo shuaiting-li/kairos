@@ -29,6 +29,8 @@ pub fn run() {
             commands::connect_google_account,
             commands::disconnect_google_account,
             commands::sync_gmail_account,
+            commands::sync_google_calendars,
+            commands::check_calendar_conflicts,
         ])
         .setup(|app| {
             let pool = tauri::async_runtime::block_on(db::connect(app.handle()))

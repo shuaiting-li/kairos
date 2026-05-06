@@ -73,7 +73,7 @@ pub struct ProviderEmailSummary {
     pub synced_at: String,
 }
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingAction {
     pub id: i64,
@@ -102,6 +102,45 @@ pub struct ScheduleItem {
     pub location: Option<String>,
     pub source_excerpt: String,
     pub created_at: String,
+    pub provider: Option<String>,
+    pub provider_account_id: Option<i64>,
+    pub provider_calendar_id: Option<String>,
+    pub provider_event_id: Option<String>,
+    pub provider_event_link: Option<String>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCalendarSummary {
+    pub id: i64,
+    pub account_id: i64,
+    pub provider: String,
+    pub provider_calendar_id: String,
+    pub summary: String,
+    pub time_zone: Option<String>,
+    pub access_role: String,
+    pub primary_calendar: bool,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCalendarEventSummary {
+    pub id: i64,
+    pub account_id: i64,
+    pub provider: String,
+    pub provider_calendar_id: String,
+    pub provider_event_id: String,
+    pub status: String,
+    pub transparency: Option<String>,
+    pub summary: String,
+    pub location: Option<String>,
+    pub start_at: String,
+    pub end_at: String,
+    pub all_day: bool,
+    pub time_zone: Option<String>,
+    pub updated_at: Option<String>,
+    pub synced_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -111,6 +150,8 @@ pub struct DashboardData {
     pub schedule: Vec<ScheduleItem>,
     pub recent_emails: Vec<SourceEmailSummary>,
     pub provider_emails: Vec<ProviderEmailSummary>,
+    pub provider_calendars: Vec<ProviderCalendarSummary>,
+    pub provider_calendar_events: Vec<ProviderCalendarEventSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -142,4 +183,36 @@ pub struct GmailSyncResult {
     pub messages_fetched: usize,
     pub messages_stored: usize,
     pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarTarget {
+    pub account_id: i64,
+    pub provider_calendar_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarSyncResult {
+    pub account_id: i64,
+    pub calendars_synced: usize,
+    pub calendars_read: usize,
+    pub events_stored: usize,
+    pub time_min: String,
+    pub time_max: String,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarConflict {
+    pub id: i64,
+    pub account_id: i64,
+    pub provider_calendar_id: String,
+    pub calendar_summary: String,
+    pub event_summary: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub all_day: bool,
 }
