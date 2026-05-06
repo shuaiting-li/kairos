@@ -1,25 +1,35 @@
-# AI Secretary — Implementation Plan
+# Kairos — Implementation Plan
 
 ## Current Status
 
-The repository currently contains a Stage 1 scaffold: a Tauri v2 + Svelte 5
-app shell, a placeholder SQLite migration, a system tray menu, CI workflow
-configuration, and module stubs. The checked acceptance boxes in this document
-are intentionally left blank until the corresponding work is implemented and
-verified.
+Latest prerelease: `v0.3.0-alpha.1`.
 
-The local MVP approval loop is implemented:
+The repository has moved beyond the original Stage 1 scaffold. The current
+alpha proves three foundations:
 
-1. Manually paste or enter an email-like message.
-2. Extract a scheduling-relevant event or task deterministically.
-3. Show it as a pending action with source context.
-4. Let the user approve or decline it.
-5. Persist approved actions to a local schedule.
+1. A local approval workflow: manually enter an email-like message, extract a
+   deterministic event/task, approve or decline it, and persist approved items
+   to a local schedule.
+2. A secure Google account foundation: connect/disconnect a Google account
+   with OAuth 2.0 Authorization Code + PKCE, store token JSON in the OS
+   keychain, refresh expired tokens, and keep only non-secret account metadata
+   in SQLite.
+3. A narrow Gmail ingestion foundation: manually sync the latest 25 Gmail
+   messages from Inbox or All email, store metadata/snippets only, and show the
+   five most recent synced provider emails in the dashboard.
 
-This proves the core workflow before adding Google/Microsoft OAuth, provider
-sync, and Claude-backed analysis.
+The project is still alpha and intentionally incomplete. It does not yet poll
+Gmail in the background, ingest full bodies or attachments, connect Microsoft
+accounts, read/write calendars, call Claude, or create provider calendar events.
+
+Near-term implementation focus should stay on Stage 3: make Gmail ingestion
+stateful and background-capable while preserving the current privacy boundary
+of metadata/snippet-only storage.
 
 ## Technology Choices
+
+This section describes the intended stack. Items marked **planned** are not yet
+installed or active in the current alpha.
 
 ### Core
 
@@ -39,16 +49,16 @@ sync, and Claude-backed analysis.
 | **sqlx** | Database (SQLite) | Compile-time checked SQL queries against SQLite. Async-native. Provides migration support. SQLite is the right choice for a local desktop app — zero deployment, single file, no server. |
 | **serde / serde_json** | Serialization | De facto standard for Rust serialization. Every API response and Tauri command boundary uses serde. |
 | **keyring** | Secure credential storage | Stores OAuth tokens in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). Tokens never touch disk in plaintext. |
-| **chrono / chrono-tz** | Date/time/timezone | Robust timezone-aware datetime handling. Critical for cross-timezone scheduling logic. |
-| **tauri-plugin-notification** | Native OS notifications | Tauri's official plugin for native notifications. Used to surface suggestions and alerts without requiring the dashboard to be open. |
-| **tauri-plugin-autostart** | Launch on login | Tauri's official plugin. The app should start automatically — a secretary that only works when you remember to open it isn't useful. |
+| **chrono / chrono-tz** | Date/time/timezone | `chrono` is currently used. `chrono-tz` is planned for robust timezone-aware scheduling. |
+| **tauri-plugin-notification** | Native OS notifications | **Planned.** Tauri's official plugin for native notifications. Used to surface suggestions and alerts without requiring the dashboard to be open. |
+| **tauri-plugin-autostart** | Launch on login | **Planned.** Tauri's official plugin. The app should start automatically — a secretary that only works when you remember to open it isn't useful. |
 
 ### Frontend
 
 | Technology | Role | Justification |
 |---|---|---|
 | **Tailwind CSS v4** | Styling | Utility-first CSS. Fast iteration, consistent design, small production bundle with purging. No need for a component library — the UI is simple (cards, lists, buttons, forms). |
-| **bits-ui** | Headless Svelte components | Accessible, unstyled primitives (dialogs, dropdowns, tooltips). Style with Tailwind. Avoids the weight of a full component library. |
+| **bits-ui** | Headless Svelte components | **Planned if needed.** Accessible, unstyled primitives (dialogs, dropdowns, tooltips). Style with Tailwind. Avoids the weight of a full component library. |
 
 ### Dev Tooling
 
@@ -56,7 +66,7 @@ sync, and Claude-backed analysis.
 |---|---|---|
 | **pnpm** | JS package manager | Faster and more disk-efficient than npm. Strict dependency resolution prevents phantom deps. |
 | **Vitest** | Frontend unit/integration tests | Fast Vite-native test runner. Compatible with Svelte component testing. |
-| **Playwright** | End-to-end tests | Cross-browser E2E testing. Can drive the Tauri webview for full integration tests. |
+| **Playwright** | End-to-end tests | **Planned.** Cross-browser E2E testing. Can drive the Tauri webview for full integration tests. |
 | **cargo test** | Rust unit/integration tests | Built into the Rust toolchain. Test each backend module in isolation. |
 | **cargo clippy** | Rust linting | Catches common mistakes, enforces idioms. Run in CI. |
 | **Biome** | TS/Svelte linting + formatting | Faster alternative to ESLint + Prettier. Single tool for both linting and formatting. |
@@ -64,7 +74,7 @@ sync, and Claude-backed analysis.
 
 ---
 
-## Architecture Overview
+## Target Architecture Overview
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -106,7 +116,7 @@ sync, and Claude-backed analysis.
 └─────────────────────────────────────────────────────────────┘
 ```
 
-**Data flow:**
+**Target data flow:**
 1. Rust email poller fetches new emails on a schedule (configurable, e.g. every 2 min)
 2. New emails are stored in SQLite and sent to Claude for analysis
 3. Claude returns structured data: detected events, tasks, deadlines
@@ -115,11 +125,21 @@ sync, and Claude-backed analysis.
 6. User opens dashboard, reviews pending actions, approves/declines
 7. Approved events are written to the correct calendar via the provider's API
 
+**Current alpha data flow:**
+1. Manual local email input can be analyzed by deterministic Rust extraction.
+2. Google accounts can be connected and disconnected through the Accounts panel.
+3. Manual Gmail read-only sync fetches metadata/snippets for recent messages.
+4. Synced Gmail rows are stored separately from manual source emails.
+5. Pending actions can be approved into the local schedule or declined.
+6. No provider email is sent to Claude, and no provider calendar is written.
+
 ---
 
 ## Implementation Stages
 
 ### Stage 1: Project Scaffold & Dev Environment
+
+**Status:** Complete.
 
 **Goal:** A working Tauri v2 app that builds, runs, and shows a hello-world
 window with system tray icon. CI pipeline is green.
@@ -143,16 +163,19 @@ window with system tray icon. CI pipeline is green.
 - GitHub Actions CI builds successfully on macOS (at minimum)
 
 **Acceptance criteria:**
-- [ ] App launches on macOS with system tray icon
-- [ ] Frontend renders a placeholder page
-- [ ] SQLite database is created on first launch
-- [ ] CI pipeline runs all checks and builds succeed
-- [ ] All configs committed: tsconfig (strict), clippy (deny warnings),
+- [x] App launches on macOS with system tray icon
+- [x] Frontend renders the working MVP dashboard
+- [x] SQLite database is created on first launch
+- [x] CI pipeline runs all checks and builds succeed
+- [x] All configs committed: tsconfig (strict), clippy (deny warnings),
       biome, tailwind
 
 ---
 
 ### Stage 2: OAuth & Multi-Account Connection
+
+**Status:** Partially complete. Google account connection is implemented and
+released in alpha. Microsoft account connection remains future work.
 
 **Goal:** Users can connect their Google and Microsoft accounts. Tokens are
 stored securely. Token refresh works silently.
@@ -178,18 +201,22 @@ stored securely. Token refresh works silently.
 - Disconnect an account → token removed from keychain, row removed from DB
 
 **Acceptance criteria:**
-- [ ] Google OAuth flow works: user clicks "Connect Google" → browser
+- [x] Google OAuth flow works: user clicks "Connect Google" → browser
       opens → consent → redirect back → account shown as connected
 - [ ] Microsoft OAuth flow works: same flow
-- [ ] Multiple accounts of the same provider can be connected
-- [ ] Tokens are never stored in SQLite or on disk in plaintext
-- [ ] Token refresh works without user interaction
-- [ ] Disconnect removes all stored credentials
-- [ ] Unit tests for token refresh logic and error handling
+- [x] Multiple Google accounts can be represented by account rows
+- [x] Tokens are never stored in SQLite or on disk in plaintext
+- [x] Token refresh works without user interaction
+- [x] Disconnect removes stored Google credentials
+- [x] Unit tests for Google token refresh logic and error handling
 
 ---
 
 ### Stage 3: Email Ingestion
+
+**Status:** Partially complete. Manual Gmail metadata/snippet sync exists.
+Background polling, incremental sync state, Microsoft Graph, full provider
+email modelling, and deduplication are not implemented.
 
 **Goal:** The app reads emails from all connected accounts in the background.
 Emails are stored locally for processing. The user sees nothing yet — this
@@ -220,18 +247,21 @@ is the invisible engine.
 - Send same email to both accounts → stored once, marked as deduplicated
 
 **Acceptance criteria:**
-- [ ] Gmail client fetches emails correctly (subject, body, sender, date)
+- [x] Gmail client fetches metadata/snippets correctly for recent messages
 - [ ] Microsoft Graph client fetches emails correctly
 - [ ] Background polling runs without blocking the UI
 - [ ] Incremental sync: only new emails are fetched after first run
 - [ ] Cross-account deduplication works by Message-ID header matching
 - [ ] Provider trait allows adding new providers without modifying core logic
 - [ ] Unit tests for email parsing, deduplication, sync state tracking
-- [ ] Integration tests against live APIs with test accounts
+- [x] Manual Gmail OAuth/API smoke test with a test account
 
 ---
 
 ### Stage 4: Calendar Integration (Read + Write)
+
+**Status:** Not started. Google Calendar scope is requested during OAuth, but
+the app does not read or write calendar data.
 
 **Goal:** The app reads all events from connected calendars and can write
 new events back. Cross-calendar conflict detection works.
@@ -275,6 +305,9 @@ new events back. Cross-calendar conflict detection works.
 ---
 
 ### Stage 5: AI Context Engine (Claude Integration)
+
+**Status:** Not started. Current extraction is deterministic and runs only on
+manual local email input.
 
 **Goal:** New emails are analysed by Claude to extract events, tasks,
 deadlines, and scheduling signals. Results are stored as structured
@@ -326,6 +359,11 @@ deadlines, and scheduling signals. Results are stored as structured
 
 ### Stage 6: Dashboard UI & Approval Flow
 
+**Status:** Partially complete for the local MVP. The dashboard shows manual
+pending actions, a local schedule, connected Google accounts, and recent synced
+Gmail metadata. Provider calendar writes, notifications, edit-before-approve,
+and live event updates are not implemented.
+
 **Goal:** The user can see pending actions, review them, approve or decline,
 and see a lightweight schedule overview. System tray notifications alert
 when new actions need attention.
@@ -358,10 +396,10 @@ when new actions need attention.
 - Schedule overview shows events from all connected calendars
 
 **Acceptance criteria:**
-- [ ] Pending actions are displayed with source context (email snippet,
+- [x] Pending actions are displayed with source context (email snippet,
       sender, detected fields)
 - [ ] Approve writes to the correct provider's calendar within 2 seconds
-- [ ] Decline dismisses without side effects
+- [x] Decline dismisses without provider side effects
 - [ ] Edit-before-approve allows changing time, title, calendar, duration
 - [ ] System tray shows pending action count
 - [ ] Native OS notification fires for new pending actions
@@ -373,6 +411,8 @@ when new actions need attention.
 ---
 
 ### Stage 7: Proactive Scheduling Intelligence
+
+**Status:** Not started.
 
 **Goal:** The app can suggest optimal time slots for tasks, protect focus
 time, warn about overloaded days, and produce daily briefings.
@@ -421,6 +461,8 @@ time, warn about overloaded days, and produce daily briefings.
 ---
 
 ### Stage 8: User Preferences, Rules & Learning
+
+**Status:** Not started.
 
 **Goal:** Users can configure their scheduling preferences, define custom
 rules, and the app learns from their behaviour over time.
@@ -472,6 +514,8 @@ rules, and the app learns from their behaviour over time.
 
 ### Stage 9: Attachment & Document Intelligence
 
+**Status:** Not started.
+
 **Goal:** The app extracts scheduling-relevant information from email
 attachments (PDFs, documents) and surfaces them as pending actions.
 
@@ -509,6 +553,10 @@ attachments (PDFs, documents) and surfaces them as pending actions.
 ---
 
 ### Stage 10: Packaging, Distribution & Polish
+
+**Status:** Partially complete. macOS development and prerelease DMG builds are
+working through Tauri and GitHub Releases. Code signing, notarisation,
+auto-update, autostart, onboarding, and production polish are not implemented.
 
 **Goal:** The app is distributable as a native installer for macOS (and
 optionally Windows). Auto-update works. The experience is polished.
@@ -550,6 +598,8 @@ optionally Windows). Auto-update works. The experience is polished.
 **Acceptance criteria:**
 - [ ] macOS `.dmg` installs and runs on a clean machine (no dev tools
       required)
+- [x] macOS alpha `.dmg` can be produced locally and attached to a GitHub
+      prerelease
 - [ ] App is code-signed and notarised (no Gatekeeper warnings)
 - [ ] Auto-update downloads and installs new versions
 - [ ] Auto-start on login works
@@ -597,6 +647,43 @@ Stages 7 and 9 can be developed in parallel after Stage 6.
 
 ---
 
+## Next Iteration Scope
+
+Recommended next iteration: **Stage 3.1 — Background Gmail Sync State**.
+
+Keep the current privacy boundary: Gmail metadata and snippets only. Do not
+ingest full bodies, attachments, or raw Gmail API responses yet.
+
+In scope:
+
+- Add per-account Gmail sync state for manual and background sync.
+- Track Gmail `historyId` or another explicit incremental cursor.
+- Add a background scheduler that can sync connected Google accounts on a
+  configurable interval.
+- Keep the existing manual **Sync Gmail** button as an explicit user action.
+- Add UI state for last sync time, last sync source, and sync errors.
+- Add tests for sync-state persistence, incremental fetch decisions, and
+  scheduler non-blocking behavior.
+
+Out of scope:
+
+- Claude analysis.
+- Calendar reads or writes.
+- Microsoft Graph.
+- Full Gmail bodies and attachments.
+- Cross-account deduplication beyond preserving the current unique provider
+  message constraint.
+
+Exit criteria:
+
+- Restarting the app does not cause a full re-sync when a sync cursor exists.
+- Background sync can run without freezing the dashboard.
+- Manual sync and background sync share the same storage and token-refresh path.
+- Tokens remain only in the OS keychain.
+- CI passes with Rust tests, clippy, fmt, frontend checks, and Tauri build.
+
+---
+
 ## Risk Register
 
 | Risk | Impact | Mitigation |
@@ -604,6 +691,6 @@ Stages 7 and 9 can be developed in parallel after Stage 6.
 | Google OAuth verification for Gmail scope is slow (weeks) | Blocks external testers | Start the verification process in Stage 2. Use test-mode (100 users) during development. |
 | Claude API costs scale unexpectedly | Budget overrun | Implement Haiku-first classification in Stage 5. Add per-account daily cost caps. Monitor in dashboard. |
 | Tauri v2 system tray has edge cases on Linux/Windows | Cross-platform issues | Focus on macOS first. Test Windows/Linux in Stage 10. |
-| OAuth token refresh race conditions | Users get logged out randomly | Implement token refresh mutex in Stage 2. Extensive integration testing. |
+| OAuth token refresh race conditions | Users get logged out randomly | Google token refresh is implemented for manual flows. Add per-account refresh coordination before background sync. |
 | Email providers rate-limit the app | Missed emails, degraded experience | Respect rate limits with exponential backoff. Use incremental sync (delta/history) to minimise API calls. |
 | Claude structured output occasionally malformed | Crash or missed actions | Validate all Claude responses against schema. Fall back to retry or skip with logging. Never crash on bad AI output. |
