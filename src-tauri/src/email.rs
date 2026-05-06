@@ -364,7 +364,7 @@ async fn gmail_sync_state(
     account_id: i64,
     scope: GmailSyncScope,
 ) -> Result<GmailSyncState, String> {
-    let current_history_id = sqlx::query_scalar::<_, String>(
+    let current_history_id = sqlx::query_scalar::<_, Option<String>>(
         "SELECT current_history_id
          FROM provider_email_sync_state
          WHERE account_id = ?1 AND provider = 'google' AND scope = ?2",
@@ -373,7 +373,9 @@ async fn gmail_sync_state(
     .bind(scope.as_db_value())
     .fetch_optional(pool)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .flatten()
+    .and_then(|history_id| normalize_optional_text(Some(history_id)));
 
     Ok(GmailSyncState { current_history_id })
 }
@@ -1334,6 +1336,44 @@ mod tests {
             statuses[0].last_error
         );
         assert_eq!(Some("background".to_string()), statuses[0].last_sync_mode);
+    }
+
+    #[tokio::test]
+    async fn sync_state_treats_uninitialized_history_cursor_as_missing() {
+        let pool = test_pool().await;
+        let account_id = insert_test_google_account(&pool, "google-sub").await;
+
+        record_gmail_sync_attempt(
+            &pool,
+            account_id,
+            GmailSyncScope::Inbox,
+            GmailSyncMode::Manual,
+            "2026-05-06T10:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let state = gmail_sync_state(&pool, account_id, GmailSyncScope::Inbox)
+            .await
+            .unwrap();
+
+        assert_eq!(None, state.current_history_id);
+
+        sqlx::query(
+            "UPDATE provider_email_sync_state
+             SET current_history_id = ''
+             WHERE account_id = ?1 AND provider = 'google' AND scope = 'inbox'",
+        )
+        .bind(account_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = gmail_sync_state(&pool, account_id, GmailSyncScope::Inbox)
+            .await
+            .unwrap();
+
+        assert_eq!(None, state.current_history_id);
     }
 
     #[tokio::test]
