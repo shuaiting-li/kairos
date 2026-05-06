@@ -67,14 +67,39 @@ const MIGRATIONS: &[&str] = &[
         provider_message_id TEXT NOT NULL,
         provider_thread_id TEXT NOT NULL,
         sender TEXT NOT NULL,
+        recipient_to TEXT NOT NULL DEFAULT '',
+        recipient_cc TEXT NOT NULL DEFAULT '',
         subject TEXT NOT NULL,
+        message_id TEXT,
+        label_ids TEXT NOT NULL DEFAULT '[]',
         snippet TEXT NOT NULL,
         received_at TEXT NOT NULL,
+        internal_date TEXT,
+        size_estimate INTEGER,
+        plain_text_body TEXT NOT NULL DEFAULT '',
+        html_body TEXT,
+        attachment_metadata_json TEXT NOT NULL DEFAULT '[]',
+        history_id TEXT,
         synced_at TEXT NOT NULL,
         UNIQUE(provider, account_id, provider_message_id)
     );",
     "CREATE INDEX IF NOT EXISTS idx_provider_emails_account_received
         ON provider_emails(account_id, received_at);",
+    "CREATE TABLE IF NOT EXISTS provider_email_sync_state (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        scope TEXT NOT NULL CHECK (scope IN ('inbox', 'all_email')),
+        current_history_id TEXT,
+        last_successful_sync_at TEXT,
+        last_attempted_sync_at TEXT,
+        last_error TEXT,
+        last_sync_mode TEXT CHECK (last_sync_mode IS NULL OR last_sync_mode IN ('manual', 'background')),
+        background_enabled INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(provider, account_id, scope)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_email_sync_state_account
+        ON provider_email_sync_state(account_id);",
     "CREATE TABLE IF NOT EXISTS provider_calendars (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -145,38 +170,124 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
+    ensure_provider_email_columns(pool).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_provider_emails_message_id
+         ON provider_emails(provider, message_id);",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
     ensure_schedule_item_provider_columns(pool).await?;
 
     Ok(())
 }
 
+async fn ensure_provider_email_columns(pool: &SqlitePool) -> Result<(), String> {
+    ensure_column(
+        pool,
+        "provider_emails",
+        "message_id",
+        "ALTER TABLE provider_emails ADD COLUMN message_id TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "recipient_to",
+        "ALTER TABLE provider_emails ADD COLUMN recipient_to TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "recipient_cc",
+        "ALTER TABLE provider_emails ADD COLUMN recipient_cc TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "label_ids",
+        "ALTER TABLE provider_emails ADD COLUMN label_ids TEXT NOT NULL DEFAULT '[]'",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "internal_date",
+        "ALTER TABLE provider_emails ADD COLUMN internal_date TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "size_estimate",
+        "ALTER TABLE provider_emails ADD COLUMN size_estimate INTEGER",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "plain_text_body",
+        "ALTER TABLE provider_emails ADD COLUMN plain_text_body TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "html_body",
+        "ALTER TABLE provider_emails ADD COLUMN html_body TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "attachment_metadata_json",
+        "ALTER TABLE provider_emails ADD COLUMN attachment_metadata_json TEXT NOT NULL DEFAULT '[]'",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_emails",
+        "history_id",
+        "ALTER TABLE provider_emails ADD COLUMN history_id TEXT",
+    )
+    .await
+}
+
 async fn ensure_schedule_item_provider_columns(pool: &SqlitePool) -> Result<(), String> {
     ensure_column(
         pool,
+        "schedule_items",
         "provider",
         "ALTER TABLE schedule_items ADD COLUMN provider TEXT CHECK (provider IS NULL OR provider IN ('google'))",
     )
     .await?;
     ensure_column(
         pool,
+        "schedule_items",
         "provider_account_id",
         "ALTER TABLE schedule_items ADD COLUMN provider_account_id INTEGER",
     )
     .await?;
     ensure_column(
         pool,
+        "schedule_items",
         "provider_calendar_id",
         "ALTER TABLE schedule_items ADD COLUMN provider_calendar_id TEXT",
     )
     .await?;
     ensure_column(
         pool,
+        "schedule_items",
         "provider_event_id",
         "ALTER TABLE schedule_items ADD COLUMN provider_event_id TEXT",
     )
     .await?;
     ensure_column(
         pool,
+        "schedule_items",
         "provider_event_link",
         "ALTER TABLE schedule_items ADD COLUMN provider_event_link TEXT",
     )
@@ -185,10 +296,11 @@ async fn ensure_schedule_item_provider_columns(pool: &SqlitePool) -> Result<(), 
 
 async fn ensure_column(
     pool: &SqlitePool,
+    table_name: &str,
     column_name: &str,
     alter_sql: &str,
 ) -> Result<(), String> {
-    let rows = sqlx::query("PRAGMA table_info(schedule_items)")
+    let rows = sqlx::query(&format!("PRAGMA table_info({table_name})"))
         .fetch_all(pool)
         .await
         .map_err(|error| error.to_string())?;
@@ -250,6 +362,40 @@ mod tests {
         .unwrap();
 
         assert_eq!(1, row.0);
+    }
+
+    #[tokio::test]
+    async fn migrations_create_gmail_sync_state_and_extended_email_storage() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let sync_state: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM sqlite_master
+             WHERE type = 'table' AND name = 'provider_email_sync_state'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let provider_email_columns = sqlx::query("PRAGMA table_info(provider_emails)")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect::<Vec<_>>();
+
+        assert_eq!(1, sync_state.0);
+        assert!(provider_email_columns.contains(&"message_id".to_string()));
+        assert!(provider_email_columns.contains(&"recipient_to".to_string()));
+        assert!(provider_email_columns.contains(&"plain_text_body".to_string()));
+        assert!(provider_email_columns.contains(&"attachment_metadata_json".to_string()));
+        assert!(provider_email_columns.contains(&"history_id".to_string()));
     }
 
     #[tokio::test]

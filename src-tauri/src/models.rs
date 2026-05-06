@@ -150,6 +150,7 @@ pub struct DashboardData {
     pub schedule: Vec<ScheduleItem>,
     pub recent_emails: Vec<SourceEmailSummary>,
     pub provider_emails: Vec<ProviderEmailSummary>,
+    pub gmail_sync_statuses: Vec<GmailSyncStatusSummary>,
     pub provider_calendars: Vec<ProviderCalendarSummary>,
     pub provider_calendar_events: Vec<ProviderCalendarEventSummary>,
 }
@@ -175,14 +176,66 @@ pub enum GmailSyncScope {
     AllEmail,
 }
 
+impl GmailSyncScope {
+    pub fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::AllEmail => "all_email",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GmailSyncMode {
+    Manual,
+    Background,
+}
+
+impl GmailSyncMode {
+    pub fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Background => "background",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GmailSyncCursorStatus {
+    Initialized,
+    Incremental,
+    Reset,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GmailSyncResult {
     pub account_id: i64,
     pub scope: GmailSyncScope,
+    pub sync_mode: GmailSyncMode,
+    pub cursor_status: GmailSyncCursorStatus,
     pub messages_fetched: usize,
+    pub messages_inserted: usize,
+    pub messages_updated: usize,
+    pub messages_skipped_duplicates: usize,
     pub messages_stored: usize,
     pub synced_at: String,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailSyncStatusSummary {
+    pub account_id: i64,
+    pub provider: String,
+    pub scope: String,
+    pub current_history_id: Option<String>,
+    pub last_successful_sync_at: Option<String>,
+    pub last_attempted_sync_at: Option<String>,
+    pub last_error: Option<String>,
+    pub last_sync_mode: Option<String>,
+    pub background_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

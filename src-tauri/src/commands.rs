@@ -319,6 +319,7 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
     .await
     .map_err(|error| error.to_string())?;
     let provider_emails = email::recent_provider_emails(pool).await?;
+    let gmail_sync_statuses = email::gmail_sync_statuses(pool).await?;
     let provider_calendars = calendar::provider_calendars(pool).await?;
     let provider_calendar_events = calendar::recent_provider_calendar_events(pool).await?;
 
@@ -327,6 +328,7 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
         schedule,
         recent_emails,
         provider_emails,
+        gmail_sync_statuses,
         provider_calendars,
         provider_calendar_events,
     })

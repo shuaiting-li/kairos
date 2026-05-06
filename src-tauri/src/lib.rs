@@ -35,13 +35,13 @@ pub fn run() {
         .setup(|app| {
             let pool = tauri::async_runtime::block_on(db::connect(app.handle()))
                 .map_err(std::io::Error::other)?;
-            app.manage(state::AppState::new(pool));
+            app.manage(state::AppState::new(pool.clone()));
 
             oauth::init();
             email::init();
             calendar::init();
             ai::init();
-            scheduler::init();
+            scheduler::init(pool);
 
             let show = MenuItem::with_id(app, "show", "Show Window", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
