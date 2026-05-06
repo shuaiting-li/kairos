@@ -2,6 +2,10 @@
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
 
+  const GOOGLE_CALENDAR_LIST_SCOPE =
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+  const GOOGLE_CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+
   type PendingAction = {
     id: number;
     emailId: number;
@@ -27,6 +31,11 @@
     location: string | null;
     sourceExcerpt: string;
     createdAt: string;
+    provider: "google" | null;
+    providerAccountId: number | null;
+    providerCalendarId: string | null;
+    providerEventId: string | null;
+    providerEventLink: string | null;
   };
 
   type SourceEmailSummary = {
@@ -50,11 +59,43 @@
     syncedAt: string;
   };
 
+  type ProviderCalendarSummary = {
+    id: number;
+    accountId: number;
+    provider: "google";
+    providerCalendarId: string;
+    summary: string;
+    timeZone: string | null;
+    accessRole: "owner" | "writer" | "reader" | "freeBusyReader" | string;
+    primaryCalendar: boolean;
+    syncedAt: string;
+  };
+
+  type ProviderCalendarEventSummary = {
+    id: number;
+    accountId: number;
+    provider: "google";
+    providerCalendarId: string;
+    providerEventId: string;
+    status: string;
+    transparency: string | null;
+    summary: string;
+    location: string | null;
+    startAt: string;
+    endAt: string;
+    allDay: boolean;
+    timeZone: string | null;
+    updatedAt: string | null;
+    syncedAt: string;
+  };
+
   type DashboardData = {
     pendingActions: PendingAction[];
     schedule: ScheduleItem[];
     recentEmails: SourceEmailSummary[];
     providerEmails: ProviderEmailSummary[];
+    providerCalendars: ProviderCalendarSummary[];
+    providerCalendarEvents: ProviderCalendarEventSummary[];
   };
 
   type AccountSummary = {
@@ -78,21 +119,53 @@
     syncedAt: string;
   };
 
+  type CalendarTarget = {
+    accountId: number;
+    providerCalendarId: string;
+  };
+
+  type CalendarSyncResult = {
+    accountId: number;
+    calendarsSynced: number;
+    calendarsRead: number;
+    eventsStored: number;
+    timeMin: string;
+    timeMax: string;
+    syncedAt: string;
+  };
+
+  type CalendarConflict = {
+    id: number;
+    accountId: number;
+    providerCalendarId: string;
+    calendarSummary: string;
+    eventSummary: string;
+    startAt: string;
+    endAt: string;
+    allDay: boolean;
+  };
+
   let dashboard = $state<DashboardData>({
     pendingActions: [],
     schedule: [],
     recentEmails: [],
     providerEmails: [],
+    providerCalendars: [],
+    providerCalendarEvents: [],
   });
   let accounts = $state<AccountSummary[]>([]);
   let googleAccounts = $derived(accounts.filter((account) => account.provider === "google"));
+  let writableCalendars = $derived(dashboard.providerCalendars.filter(isWritableCalendar));
   let sender = $state("alex@example.com");
   let subject = $state("Coffee");
   let body = $state("Let's meet Thursday 3pm at Costa Coffee on Strand.");
   let isBusy = $state(false);
   let isAccountBusy = $state(false);
   let syncingAccountId = $state<number | null>(null);
+  let syncingCalendarAccountId = $state<number | null>(null);
   let gmailSyncScope = $state<GmailSyncScope>("inbox");
+  let selectedCalendarByActionId = $state<Record<number, string>>({});
+  let calendarConflictsByActionId = $state<Record<number, CalendarConflict[]>>({});
   let errorMessage = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
@@ -109,13 +182,11 @@
 
       dashboard = dashboardData;
       accounts = accountData;
+      applyDefaultCalendarSelections(dashboardData);
+      await refreshConflictWarnings(dashboardData);
     } catch (error) {
       errorMessage = messageFrom(error);
     }
-  }
-
-  async function refreshAccounts() {
-    accounts = await invoke<AccountSummary[]>("list_accounts");
   }
 
   async function analyzeEmail() {
@@ -145,14 +216,21 @@
     }
   }
 
-  async function approveAction(actionId: number) {
+  async function approveAction(action: PendingAction) {
     isBusy = true;
     errorMessage = null;
     notice = null;
 
     try {
-      dashboard = await invoke<DashboardData>("approve_action", { actionId });
-      notice = "Action approved.";
+      const calendarTarget = action.kind === "event" ? calendarTargetForAction(action) : null;
+
+      dashboard = await invoke<DashboardData>("approve_action", {
+        actionId: action.id,
+        calendarTarget,
+      });
+      applyDefaultCalendarSelections(dashboard);
+      await refreshConflictWarnings(dashboard);
+      notice = calendarTarget ? "Action approved in Google Calendar." : "Action approved.";
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
@@ -167,6 +245,8 @@
 
     try {
       dashboard = await invoke<DashboardData>("decline_action", { actionId });
+      applyDefaultCalendarSelections(dashboard);
+      await refreshConflictWarnings(dashboard);
       notice = "Action declined.";
     } catch (error) {
       errorMessage = messageFrom(error);
@@ -182,6 +262,8 @@
 
     try {
       dashboard = await invoke<DashboardData>("reset_demo_data");
+      applyDefaultCalendarSelections(dashboard);
+      await refreshConflictWarnings(dashboard);
       notice = "Local data cleared.";
     } catch (error) {
       errorMessage = messageFrom(error);
@@ -198,7 +280,7 @@
     try {
       const account = await invoke<AccountSummary>("connect_google_account");
 
-      await refreshAccounts();
+      await refresh();
       notice = `Connected ${account.email}.`;
     } catch (error) {
       errorMessage = messageFrom(error);
@@ -214,6 +296,7 @@
 
     try {
       accounts = await invoke<AccountSummary[]>("disconnect_google_account", { accountId });
+      await refresh();
       notice = "Google account disconnected.";
     } catch (error) {
       errorMessage = messageFrom(error);
@@ -239,6 +322,25 @@
       errorMessage = messageFrom(error);
     } finally {
       syncingAccountId = null;
+    }
+  }
+
+  async function syncGoogleCalendars(accountId: number) {
+    syncingCalendarAccountId = accountId;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      const result = await invoke<CalendarSyncResult>("sync_google_calendars", {
+        accountId,
+      });
+
+      await refresh();
+      notice = `Synced ${result.eventsStored} calendar events across ${result.calendarsRead} readable calendars.`;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      syncingCalendarAccountId = null;
     }
   }
 
@@ -311,7 +413,22 @@
       labels.push("Calendar events");
     }
 
+    if (values.includes(GOOGLE_CALENDAR_LIST_SCOPE)) {
+      labels.push("Calendar list");
+    }
+
     return labels.length > 0 ? labels.join(", ") : "No scopes recorded";
+  }
+
+  function hasGoogleScope(account: AccountSummary, scope: string) {
+    return account.scopes.split(/\s+/).includes(scope);
+  }
+
+  function needsCalendarReconnect(account: AccountSummary) {
+    return (
+      !hasGoogleScope(account, GOOGLE_CALENDAR_LIST_SCOPE) ||
+      !hasGoogleScope(account, GOOGLE_CALENDAR_EVENTS_SCOPE)
+    );
   }
 
   function gmailSyncScopeLabel(scope: GmailSyncScope) {
@@ -325,6 +442,112 @@
     return gmailSyncScope === scope
       ? `${base} bg-zinc-950 text-white`
       : `${base} text-zinc-600 hover:bg-zinc-100`;
+  }
+
+  function isWritableCalendar(calendar: ProviderCalendarSummary) {
+    return calendar.accessRole === "owner" || calendar.accessRole === "writer";
+  }
+
+  function calendarsForAccount(accountId: number) {
+    return dashboard.providerCalendars.filter((calendar) => calendar.accountId === accountId);
+  }
+
+  function writableCalendarCount(accountId: number) {
+    return calendarsForAccount(accountId).filter(isWritableCalendar).length;
+  }
+
+  function calendarSummaryForEvent(event: ProviderCalendarEventSummary) {
+    return (
+      dashboard.providerCalendars.find(
+        (calendar) =>
+          calendar.accountId === event.accountId &&
+          calendar.providerCalendarId === event.providerCalendarId,
+      )?.summary ?? event.providerCalendarId
+    );
+  }
+
+  function calendarOptionKey(calendar: ProviderCalendarSummary) {
+    return `${calendar.accountId}::${calendar.providerCalendarId}`;
+  }
+
+  function defaultWritableCalendar(calendars: ProviderCalendarSummary[]) {
+    return (
+      calendars.find((calendar) => calendar.primaryCalendar && isWritableCalendar(calendar)) ??
+      calendars.find(isWritableCalendar) ??
+      null
+    );
+  }
+
+  function applyDefaultCalendarSelections(data: DashboardData) {
+    const defaultCalendar = defaultWritableCalendar(data.providerCalendars);
+    const nextSelections: Record<number, string> = {};
+
+    for (const action of data.pendingActions) {
+      if (action.kind !== "event") {
+        continue;
+      }
+
+      const current = selectedCalendarByActionId[action.id];
+      nextSelections[action.id] =
+        current && calendarTargetFromKey(current) ? current : defaultCalendar ? calendarOptionKey(defaultCalendar) : "";
+    }
+
+    selectedCalendarByActionId = nextSelections;
+  }
+
+  function selectedCalendarValue(action: PendingAction) {
+    return selectedCalendarByActionId[action.id] ?? "";
+  }
+
+  function updateSelectedCalendar(actionId: number, value: string) {
+    selectedCalendarByActionId = {
+      ...selectedCalendarByActionId,
+      [actionId]: value,
+    };
+  }
+
+  function calendarTargetForAction(action: PendingAction): CalendarTarget | null {
+    return calendarTargetFromKey(selectedCalendarValue(action));
+  }
+
+  function calendarTargetFromKey(value: string): CalendarTarget | null {
+    const [accountId, providerCalendarId] = value.split("::");
+    const parsedAccountId = Number(accountId);
+
+    if (!Number.isInteger(parsedAccountId) || providerCalendarId.trim().length === 0) {
+      return null;
+    }
+
+    const calendar = dashboard.providerCalendars.find(
+      (candidate) =>
+        candidate.accountId === parsedAccountId &&
+        candidate.providerCalendarId === providerCalendarId &&
+        isWritableCalendar(candidate),
+    );
+
+    return calendar ? { accountId: parsedAccountId, providerCalendarId } : null;
+  }
+
+  function conflictsForAction(action: PendingAction) {
+    return calendarConflictsByActionId[action.id] ?? [];
+  }
+
+  async function refreshConflictWarnings(data: DashboardData) {
+    const eventActions = data.pendingActions.filter(
+      (action) => action.kind === "event" && action.startAt && action.endAt,
+    );
+    const entries = await Promise.all(
+      eventActions.map(async (action) => {
+        const conflicts = await invoke<CalendarConflict[]>("check_calendar_conflicts", {
+          startAt: action.startAt,
+          endAt: action.endAt,
+        });
+
+        return [action.id, conflicts] as const;
+      }),
+    );
+
+    calendarConflictsByActionId = Object.fromEntries(entries);
   }
 </script>
 
@@ -343,7 +566,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy || syncingAccountId !== null}
+          disabled={isBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
           onclick={refresh}
         >
           Refresh
@@ -351,7 +574,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy || syncingAccountId !== null}
+          disabled={isBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
           onclick={resetDemoData}
         >
           Clear
@@ -462,12 +685,42 @@
                 </div>
               </dl>
 
+              {#if action.kind === "event" && writableCalendars.length > 0}
+                <label class="mt-4 block">
+                  <span class="mb-1 block text-sm font-medium text-zinc-700">Calendar</span>
+                  <select
+                    class="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                    value={selectedCalendarValue(action)}
+                    disabled={isBusy}
+                    onchange={(event) =>
+                      updateSelectedCalendar(action.id, event.currentTarget.value)}
+                  >
+                    {#each writableCalendars as calendar}
+                      <option value={calendarOptionKey(calendar)}>
+                        {calendar.summary}{calendar.primaryCalendar ? " (primary)" : ""}
+                      </option>
+                    {/each}
+                  </select>
+                </label>
+              {/if}
+
+              {#if conflictsForAction(action).length > 0}
+                <div class="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                  <p class="font-semibold">Calendar conflict</p>
+                  {#each conflictsForAction(action).slice(0, 2) as conflict}
+                    <p class="mt-1 break-words">
+                      {conflict.eventSummary} on {conflict.calendarSummary}, {formatDateTime(conflict.startAt)}
+                    </p>
+                  {/each}
+                </div>
+              {/if}
+
               <div class="mt-4 flex flex-wrap gap-2">
                 <button
                   class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
                   type="button"
                   disabled={isBusy}
-                  onclick={() => void approveAction(action.id)}
+                  onclick={() => void approveAction(action)}
                 >
                   Approve
                 </button>
@@ -499,7 +752,7 @@
             <button
               class="w-full rounded-md bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
               type="button"
-              disabled={isAccountBusy || syncingAccountId !== null}
+              disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
               onclick={() => void connectGoogle()}
             >
               {isAccountBusy ? "Connecting" : "Connect Google"}
@@ -528,7 +781,19 @@
                     <dt class="text-zinc-500">Token Expiry</dt>
                     <dd class="font-medium text-zinc-900">{formatDateTime(account.tokenExpiresAt)}</dd>
                   </div>
+                  <div>
+                    <dt class="text-zinc-500">Calendars</dt>
+                    <dd class="font-medium text-zinc-900">
+                      {calendarsForAccount(account.id).length} synced, {writableCalendarCount(account.id)} writable
+                    </dd>
+                  </div>
                 </dl>
+
+                {#if needsCalendarReconnect(account)}
+                  <p class="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                    Reconnect Google to grant calendar access.
+                  </p>
+                {/if}
 
                 <div class="mt-3">
                   <p class="mb-2 text-xs font-medium uppercase tracking-normal text-zinc-500">Sync Source</p>
@@ -537,7 +802,7 @@
                       class={syncScopeButtonClass("inbox")}
                       type="button"
                       aria-pressed={gmailSyncScope === "inbox"}
-                      disabled={isAccountBusy || syncingAccountId !== null}
+                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
                       onclick={() => (gmailSyncScope = "inbox")}
                     >
                       Inbox
@@ -546,7 +811,7 @@
                       class={syncScopeButtonClass("allEmail")}
                       type="button"
                       aria-pressed={gmailSyncScope === "allEmail"}
-                      disabled={isAccountBusy || syncingAccountId !== null}
+                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
                       onclick={() => (gmailSyncScope = "allEmail")}
                     >
                       All email
@@ -558,20 +823,70 @@
                   <button
                     class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                     type="button"
-                    disabled={isAccountBusy || syncingAccountId !== null}
+                    disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
                     onclick={() => void disconnectGoogle(account.id)}
                   >
                     Disconnect
                   </button>
+                  {#if needsCalendarReconnect(account)}
+                    <button
+                      class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                      type="button"
+                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      onclick={() => void connectGoogle()}
+                    >
+                      {isAccountBusy ? "Reconnecting" : "Reconnect Google"}
+                    </button>
+                  {:else}
+                    <button
+                      class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                      type="button"
+                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      onclick={() => void syncGoogleCalendars(account.id)}
+                    >
+                      {syncingCalendarAccountId === account.id ? "Syncing" : "Sync Calendars"}
+                    </button>
+                  {/if}
                   <button
                     class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
                     type="button"
-                    disabled={isAccountBusy || syncingAccountId !== null}
+                    disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
                     onclick={() => void syncGmail(account.id)}
                   >
                     {syncingAccountId === account.id ? "Syncing" : "Sync Gmail"}
                   </button>
                 </div>
+              </article>
+            {/each}
+          {/if}
+        </div>
+      </section>
+
+      <section class="rounded-lg border border-zinc-200 bg-white">
+        <div class="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
+          <h2 class="text-sm font-semibold uppercase tracking-normal text-zinc-500">Synced Calendar</h2>
+          <span class="rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
+            {dashboard.providerCalendarEvents.length}
+          </span>
+        </div>
+        <div class="space-y-3 p-4">
+          {#if dashboard.providerCalendarEvents.length === 0}
+            <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
+              No synced calendar events.
+            </p>
+          {:else}
+            {#each dashboard.providerCalendarEvents as event}
+              <article class="rounded-lg border border-zinc-200 p-3">
+                <p class="text-xs font-semibold uppercase tracking-normal text-zinc-500">
+                  {calendarSummaryForEvent(event)}
+                </p>
+                <h3 class="mt-1 break-words text-sm font-semibold">{event.summary}</h3>
+                <p class="mt-2 text-sm text-zinc-700">
+                  {event.allDay ? "All day" : formatDateTime(event.startAt)}
+                </p>
+                {#if event.location}
+                  <p class="mt-1 break-words text-sm text-zinc-500">{event.location}</p>
+                {/if}
               </article>
             {/each}
           {/if}
@@ -595,6 +910,16 @@
                 <p class="mt-2 text-sm text-zinc-700">{formatDateTime(item.startAt)}</p>
                 {#if item.location}
                   <p class="mt-1 break-words text-sm text-zinc-500">{item.location}</p>
+                {/if}
+                {#if item.provider === "google" && item.providerEventLink}
+                  <a
+                    class="mt-2 inline-block break-words text-sm font-medium text-zinc-900 underline underline-offset-2"
+                    href={item.providerEventLink}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open in Google Calendar
+                  </a>
                 {/if}
               </article>
             {/each}
