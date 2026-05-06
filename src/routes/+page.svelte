@@ -5,6 +5,7 @@
   const GOOGLE_CALENDAR_LIST_SCOPE =
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
   const GOOGLE_CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+  const GOOGLE_GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
   type PendingAction = {
     id: number;
@@ -94,6 +95,7 @@
     schedule: ScheduleItem[];
     recentEmails: SourceEmailSummary[];
     providerEmails: ProviderEmailSummary[];
+    gmailSyncStatuses: GmailSyncStatusSummary[];
     providerCalendars: ProviderCalendarSummary[];
     providerCalendarEvents: ProviderCalendarEventSummary[];
   };
@@ -110,13 +112,33 @@
   };
 
   type GmailSyncScope = "inbox" | "allEmail";
+  type GmailSyncStateScope = "inbox" | "all_email";
+  type GmailSyncMode = "manual" | "background";
+  type GmailSyncCursorStatus = "initialized" | "incremental" | "reset";
 
   type GmailSyncResult = {
     accountId: number;
     scope: GmailSyncScope;
+    syncMode: GmailSyncMode;
+    cursorStatus: GmailSyncCursorStatus;
     messagesFetched: number;
+    messagesInserted: number;
+    messagesUpdated: number;
+    messagesSkippedDuplicates: number;
     messagesStored: number;
     syncedAt: string;
+  };
+
+  type GmailSyncStatusSummary = {
+    accountId: number;
+    provider: "google";
+    scope: GmailSyncStateScope;
+    currentHistoryId: string | null;
+    lastSuccessfulSyncAt: string | null;
+    lastAttemptedSyncAt: string | null;
+    lastError: string | null;
+    lastSyncMode: GmailSyncMode | null;
+    backgroundEnabled: boolean;
   };
 
   type CalendarTarget = {
@@ -150,6 +172,7 @@
     schedule: [],
     recentEmails: [],
     providerEmails: [],
+    gmailSyncStatuses: [],
     providerCalendars: [],
     providerCalendarEvents: [],
   });
@@ -317,7 +340,7 @@
       });
 
       await refresh();
-      notice = `Synced ${result.messagesStored} Gmail messages from ${gmailSyncScopeLabel(result.scope)}.`;
+      notice = `Synced ${result.messagesStored} Gmail messages from ${gmailSyncScopeLabel(result.scope)} (${result.messagesInserted} new, ${result.messagesUpdated} updated, ${result.messagesSkippedDuplicates} duplicate${result.messagesSkippedDuplicates === 1 ? "" : "s"} skipped; ${gmailCursorStatusLabel(result.cursorStatus)}).`;
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
@@ -405,7 +428,7 @@
       labels.push("Profile");
     }
 
-    if (values.includes("https://www.googleapis.com/auth/gmail.readonly")) {
+    if (values.includes(GOOGLE_GMAIL_READONLY_SCOPE)) {
       labels.push("Gmail read");
     }
 
@@ -431,8 +454,38 @@
     );
   }
 
-  function gmailSyncScopeLabel(scope: GmailSyncScope) {
-    return scope === "allEmail" ? "All email" : "Inbox";
+  function gmailSyncScopeLabel(scope: GmailSyncScope | GmailSyncStateScope | string) {
+    return scope === "allEmail" || scope === "all_email" ? "All email" : "Inbox";
+  }
+
+  function gmailCursorStatusLabel(status: GmailSyncCursorStatus) {
+    if (status === "reset") {
+      return "cursor reset";
+    }
+
+    if (status === "initialized") {
+      return "cursor initialized";
+    }
+
+    return "incremental cursor";
+  }
+
+  function gmailSyncModeLabel(mode: GmailSyncMode | null) {
+    if (mode === "background") {
+      return "Background";
+    }
+
+    if (mode === "manual") {
+      return "Manual";
+    }
+
+    return "None";
+  }
+
+  function gmailStatusesForAccount(accountId: number) {
+    return dashboard.gmailSyncStatuses
+      .filter((status) => status.accountId === accountId)
+      .sort((left, right) => Number(left.scope === "all_email") - Number(right.scope === "all_email"));
   }
 
   function syncScopeButtonClass(scope: GmailSyncScope) {
@@ -788,6 +841,51 @@
                     </dd>
                   </div>
                 </dl>
+
+                {#if hasGoogleScope(account, GOOGLE_GMAIL_READONLY_SCOPE)}
+                  <div class="mt-3 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2">
+                    <div class="flex items-center justify-between gap-3">
+                      <p class="text-xs font-medium uppercase tracking-normal text-zinc-500">Gmail Sync</p>
+                      <span class="text-xs font-medium text-zinc-600">Background enabled</span>
+                    </div>
+
+                    {#if gmailStatusesForAccount(account.id).length === 0}
+                      <p class="mt-2 text-sm text-zinc-600">Waiting for the first Inbox background sync.</p>
+                    {:else}
+                      <div class="mt-2 space-y-2">
+                        {#each gmailStatusesForAccount(account.id) as status}
+                          <div class="rounded-md bg-white px-3 py-2 text-sm">
+                            <div class="flex items-center justify-between gap-3">
+                              <p class="font-medium text-zinc-900">{gmailSyncScopeLabel(status.scope)}</p>
+                              <p class="text-xs text-zinc-500">{gmailSyncModeLabel(status.lastSyncMode)}</p>
+                            </div>
+                            <dl class="mt-2 grid gap-1 text-xs text-zinc-600">
+                              <div class="flex justify-between gap-3">
+                                <dt>Last sync</dt>
+                                <dd class="text-right text-zinc-900">{formatDateTime(status.lastSuccessfulSyncAt)}</dd>
+                              </div>
+                              <div class="flex justify-between gap-3">
+                                <dt>Last attempt</dt>
+                                <dd class="text-right text-zinc-900">{formatDateTime(status.lastAttemptedSyncAt)}</dd>
+                              </div>
+                              <div class="flex justify-between gap-3">
+                                <dt>Cursor</dt>
+                                <dd class="max-w-36 truncate text-right text-zinc-900">
+                                  {status.currentHistoryId || "Not initialized"}
+                                </dd>
+                              </div>
+                            </dl>
+                            {#if status.lastError}
+                              <p class="mt-2 break-words rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700">
+                                {status.lastError}
+                              </p>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
 
                 {#if needsCalendarReconnect(account)}
                   <p class="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
