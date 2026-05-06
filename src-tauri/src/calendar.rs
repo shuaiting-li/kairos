@@ -174,12 +174,14 @@ async fn sync_google_calendars_with_client(
             let events = fetch_google_calendar_events(
                 http_client,
                 access_token,
-                &metadata.provider_calendar_id,
-                metadata.time_zone.as_deref(),
-                &time_min,
-                &time_max,
-                &synced_at,
-                account_id,
+                CalendarEventFetchContext {
+                    account_id,
+                    calendar_id: &metadata.provider_calendar_id,
+                    calendar_time_zone: metadata.time_zone.as_deref(),
+                    time_min: &time_min,
+                    time_max: &time_max,
+                    synced_at: &synced_at,
+                },
             )
             .await?;
 
@@ -272,23 +274,18 @@ async fn fetch_google_calendar_list(
 async fn fetch_google_calendar_events(
     http_client: &Client,
     access_token: &str,
-    calendar_id: &str,
-    calendar_time_zone: Option<&str>,
-    time_min: &str,
-    time_max: &str,
-    synced_at: &str,
-    account_id: i64,
+    context: CalendarEventFetchContext<'_>,
 ) -> Result<Vec<ProviderCalendarEventMetadata>, String> {
     let mut events = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
         let mut request = http_client
-            .get(google_calendar_event_url(calendar_id, None)?)
+            .get(google_calendar_event_url(context.calendar_id, None)?)
             .bearer_auth(access_token)
             .query(&[
-                ("timeMin", time_min),
-                ("timeMax", time_max),
+                ("timeMin", context.time_min),
+                ("timeMax", context.time_max),
                 ("singleEvents", "true"),
                 ("orderBy", "startTime"),
                 ("showDeleted", "false"),
@@ -310,11 +307,11 @@ async fn fetch_google_calendar_events(
 
         for event in response.items {
             events.push(ProviderCalendarEventMetadata::from_google_event(
-                account_id,
-                calendar_id,
-                calendar_time_zone,
+                context.account_id,
+                context.calendar_id,
+                context.calendar_time_zone,
                 event,
-                synced_at,
+                context.synced_at,
             )?);
         }
 
@@ -803,6 +800,15 @@ struct WritableCalendarTarget {
     account_id: i64,
     provider_calendar_id: String,
     access_role: String,
+}
+
+struct CalendarEventFetchContext<'a> {
+    account_id: i64,
+    calendar_id: &'a str,
+    calendar_time_zone: Option<&'a str>,
+    time_min: &'a str,
+    time_max: &'a str,
+    synced_at: &'a str,
 }
 
 #[derive(Debug, FromRow)]

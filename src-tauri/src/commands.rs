@@ -168,12 +168,11 @@ pub async fn approve_action(
             .as_ref()
             .map(|event| event.provider_event_id.as_str()),
     )
-    .bind(provider_event.as_ref().and_then(|event| {
-        event
-            .provider_event_link
+    .bind(
+        provider_event
             .as_ref()
-            .map(std::string::String::as_str)
-    }))
+            .and_then(|event| event.provider_event_link.as_deref()),
+    )
     .execute(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
