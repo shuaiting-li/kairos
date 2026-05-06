@@ -2,10 +2,13 @@
 
 ## Current Status
 
-Latest prerelease: `v0.3.0-alpha.1`.
+Latest prerelease: `v0.4.0-alpha.1`.
+
+Active implementation branch: `feature/gmail-stage-3-completion`, targeting
+`v0.5.0-alpha.1`.
 
 The repository has moved beyond the original Stage 1 scaffold. The current
-alpha proves three foundations:
+alpha proves four foundations:
 
 1. A local approval workflow: manually enter an email-like message, extract a
    deterministic event/task, approve or decline it, and persist approved items
@@ -14,17 +17,20 @@ alpha proves three foundations:
    with OAuth 2.0 Authorization Code + PKCE, store token JSON in the OS
    keychain, refresh expired tokens, and keep only non-secret account metadata
    in SQLite.
-3. A narrow Gmail ingestion foundation: manually sync the latest 25 Gmail
-   messages from Inbox or All email, store metadata/snippets only, and show the
-   five most recent synced provider emails in the dashboard.
+3. A Google Calendar foundation: manually sync Google calendars/events,
+   cache a rolling schedule window, warn on local conflicts, and write approved
+   event actions to a selected writable Google calendar.
+4. A Gmail ingestion foundation: manually sync Gmail, and on the active Stage 3
+   branch store Gmail bodies, metadata, attachment metadata, sync state, and
+   `historyId` cursors for background-capable incremental sync.
 
 The project is still alpha and intentionally incomplete. It does not yet poll
-Gmail in the background, ingest full bodies or attachments, connect Microsoft
-accounts, read/write calendars, call Claude, or create provider calendar events.
+Microsoft accounts, call Claude, analyze provider emails into pending actions,
+or process attachment content.
 
-Near-term implementation focus should stay on Stage 3: make Gmail ingestion
-stateful and background-capable while preserving the current privacy boundary
-of metadata/snippet-only storage.
+Near-term implementation focus is finishing Stage 3 for Gmail only, then moving
+to Stage 5 so the LLM engine can analyze locally stored Gmail content together
+with Google Calendar context.
 
 ## Technology Choices
 
@@ -128,10 +134,12 @@ installed or active in the current alpha.
 **Current alpha data flow:**
 1. Manual local email input can be analyzed by deterministic Rust extraction.
 2. Google accounts can be connected and disconnected through the Accounts panel.
-3. Manual Gmail read-only sync fetches metadata/snippets for recent messages.
-4. Synced Gmail rows are stored separately from manual source emails.
-5. Pending actions can be approved into the local schedule or declined.
-6. No provider email is sent to Claude, and no provider calendar is written.
+3. Gmail read-only sync stores provider email rows separately from manual source
+   emails.
+4. Google Calendar sync stores calendar/event context locally.
+5. Pending actions can be approved into the local schedule, and event actions
+   can be written to a selected writable Google calendar.
+6. No provider email is sent to Claude yet.
 
 ---
 
@@ -214,9 +222,10 @@ stored securely. Token refresh works silently.
 
 ### Stage 3: Email Ingestion
 
-**Status:** Partially complete. Manual Gmail metadata/snippet sync exists.
-Background polling, incremental sync state, Microsoft Graph, full provider
-email modelling, and deduplication are not implemented.
+**Status:** Active for Gmail. The `feature/gmail-stage-3-completion` branch
+implements Gmail-only background sync, `historyId` incremental sync state, full
+body storage, attachment metadata storage, and Message-ID deduplication.
+Microsoft Graph remains future work.
 
 **Goal:** The app reads emails from all connected accounts in the background.
 Emails are stored locally for processing. The user sees nothing yet — this
@@ -247,21 +256,24 @@ is the invisible engine.
 - Send same email to both accounts → stored once, marked as deduplicated
 
 **Acceptance criteria:**
-- [x] Gmail client fetches metadata/snippets correctly for recent messages
+- [x] Gmail client fetches metadata, snippets, and parsed bodies for recent
+      messages
 - [ ] Microsoft Graph client fetches emails correctly
-- [ ] Background polling runs without blocking the UI
-- [ ] Incremental sync: only new emails are fetched after first run
-- [ ] Cross-account deduplication works by Message-ID header matching
+- [x] Gmail background polling runs without blocking the UI
+- [x] Gmail incremental sync uses `historyId` after first sync
+- [x] Gmail cross-account deduplication works by Message-ID header matching
 - [ ] Provider trait allows adding new providers without modifying core logic
-- [ ] Unit tests for email parsing, deduplication, sync state tracking
+- [x] Unit tests for Gmail parsing, deduplication, sync state tracking, and
+      scheduler skip behavior
 - [x] Manual Gmail OAuth/API smoke test with a test account
 
 ---
 
 ### Stage 4: Calendar Integration (Read + Write)
 
-**Status:** Not started. Google Calendar scope is requested during OAuth, but
-the app does not read or write calendar data.
+**Status:** Partially complete. Google Calendar read/write support shipped in
+`v0.4.0-alpha.1`. Microsoft Calendar, background calendar sync, and advanced
+scheduling logic remain future work.
 
 **Goal:** The app reads all events from connected calendars and can write
 new events back. Cross-calendar conflict detection works.
@@ -290,16 +302,15 @@ new events back. Cross-calendar conflict detection works.
   timezone
 
 **Acceptance criteria:**
-- [ ] Google Calendar events are read correctly (title, time, timezone,
+- [x] Google Calendar events are read correctly (title, time, timezone,
       participants, location)
 - [ ] Microsoft Calendar events are read correctly
-- [ ] Events can be created on the correct provider's calendar
+- [x] Event actions can be created on a selected writable Google Calendar
 - [ ] Conflict detection works across providers (Google event conflicts
       with Microsoft event)
-- [ ] Timezone handling: events are stored in UTC internally, displayed in
-      user's local timezone
-- [ ] Calendar sync only fetches the rolling window, not entire history
-- [ ] Unit tests for conflict detection algorithm
+- [x] Timezone metadata is stored for synced Google events
+- [x] Google Calendar sync only fetches the rolling window, not entire history
+- [x] Unit tests cover Google event parsing and local conflict detection
 - [ ] Integration tests: create event → verify via API → delete
 
 ---
@@ -361,8 +372,9 @@ deadlines, and scheduling signals. Results are stored as structured
 
 **Status:** Partially complete for the local MVP. The dashboard shows manual
 pending actions, a local schedule, connected Google accounts, and recent synced
-Gmail metadata. Provider calendar writes, notifications, edit-before-approve,
-and live event updates are not implemented.
+Gmail. It also shows synced Google Calendar events, conflict warnings, and
+calendar selectors for event approval. Notifications, edit-before-approve, and
+live event updates are not implemented.
 
 **Goal:** The user can see pending actions, review them, approve or decline,
 and see a lightweight schedule overview. System tray notifications alert
@@ -398,7 +410,7 @@ when new actions need attention.
 **Acceptance criteria:**
 - [x] Pending actions are displayed with source context (email snippet,
       sender, detected fields)
-- [ ] Approve writes to the correct provider's calendar within 2 seconds
+- [x] Approve writes event actions to the selected writable Google Calendar
 - [x] Decline dismisses without provider side effects
 - [ ] Edit-before-approve allows changing time, title, calendar, duration
 - [ ] System tray shows pending action count
@@ -649,36 +661,79 @@ Stages 7 and 9 can be developed in parallel after Stage 6.
 
 ## Next Iteration Scope
 
-Recommended next iteration: **Stage 3.1 — Background Gmail Sync State**.
+Recommended next iteration after `v0.5.0-alpha.1`: **Stage 5.1 — Gmail to
+Pending Actions LLM Engine**.
 
-Keep the current privacy boundary: Gmail metadata and snippets only. Do not
-ingest full bodies, attachments, or raw Gmail API responses yet.
+Use the completed Gmail body store and Google Calendar cache as the local
+context foundation. Keep Outlook/Microsoft, attachment-content extraction, and
+automatic calendar writes out of scope.
 
 In scope:
 
-- Add per-account Gmail sync state for manual and background sync.
-- Track Gmail `historyId` or another explicit incremental cursor.
-- Add a background scheduler that can sync connected Google accounts on a
-  configurable interval.
-- Keep the existing manual **Sync Gmail** button as an explicit user action.
-- Add UI state for last sync time, last sync source, and sync errors.
-- Add tests for sync-state persistence, incremental fetch decisions, and
-  scheduler non-blocking behavior.
+- Add Claude API configuration and a Rust-only analysis client.
+- Select newly synced Gmail rows that have not yet been analyzed.
+- Use a cheap classification step to skip non-scheduling email before deeper
+  extraction.
+- Send bounded plain-text email content plus local calendar context to Claude.
+- Validate structured outputs for detected events, tasks, and deadlines.
+- Store LLM-created pending actions linked back to provider emails.
+- Keep approval manual; event approvals may use the existing Google Calendar
+  write path.
+- Add tests with fixture emails for meetings, tasks, deadlines, newsletters,
+  malformed model output, and idempotent analysis.
 
 Out of scope:
 
-- Claude analysis.
-- Calendar reads or writes.
+- Outlook/Microsoft Graph.
+- Gmail attachment-content download or document parsing.
+- Automatic approval or automatic calendar writes.
+- Smart replies, email drafting, or inbox UI.
+- Long-term preference learning.
+- Production OAuth verification work.
+
+Exit criteria:
+
+- A synced Gmail message can produce a validated pending action without manual
+  email entry.
+- Non-scheduling messages are skipped or marked analyzed without creating
+  pending actions.
+- Pending actions preserve enough source context for review without exposing
+  tokens or raw provider responses.
+- Approval remains explicit and can write event actions to Google Calendar.
+- CI passes with Rust tests, clippy, fmt, frontend checks, and Tauri build.
+
+---
+
+## Current Iteration Scope
+
+Active iteration: **Stage 3.2 — Gmail Stage 3 Completion**.
+
+In scope:
+
+- Store Gmail body text, optional HTML, headers, labels, attachment metadata,
+  and size/internal-date metadata.
+- Track Gmail sync state per Google account and label scope.
+- Use `historyId` incremental sync for manual and background sync.
+- Default background sync to Inbox on a 2-minute interval.
+- Fall back to bounded Inbox resync when Gmail returns an expired history
+  cursor.
+- Surface Gmail sync status and errors in the Accounts panel.
+- Preserve current manual sync controls for Inbox and All email.
+
+Out of scope:
+
 - Microsoft Graph.
-- Full Gmail bodies and attachments.
-- Cross-account deduplication beyond preserving the current unique provider
-  message constraint.
+- Claude/LLM processing.
+- Gmail Pub/Sub watch.
+- Attachment bytes or raw Gmail responses.
+- Release/tag creation before validation.
 
 Exit criteria:
 
 - Restarting the app does not cause a full re-sync when a sync cursor exists.
 - Background sync can run without freezing the dashboard.
 - Manual sync and background sync share the same storage and token-refresh path.
+- Gmail body content is stored locally for the next LLM iteration.
 - Tokens remain only in the OS keychain.
 - CI passes with Rust tests, clippy, fmt, frontend checks, and Tauri build.
 
