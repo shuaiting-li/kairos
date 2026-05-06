@@ -14,7 +14,7 @@ use crate::{
 
 const GOOGLE_CALENDAR_LIST_URL: &str =
     "https://www.googleapis.com/calendar/v3/users/me/calendarList";
-const GOOGLE_CALENDAR_API_BASE_URL: &str = "https://www.googleapis.com/calendar/v3/calendars/";
+const GOOGLE_CALENDAR_API_BASE_URL: &str = "https://www.googleapis.com/calendar/v3";
 const CALENDAR_SYNC_PAST_DAYS: i64 = 7;
 const CALENDAR_SYNC_FUTURE_DAYS: i64 = 30;
 
@@ -574,7 +574,10 @@ fn google_calendar_event_url(
             .path_segments_mut()
             .map_err(|_| "Google Calendar API URL cannot be a base URL.".to_string())?;
 
-        segments.push(provider_calendar_id).push("events");
+        segments
+            .push("calendars")
+            .push(provider_calendar_id)
+            .push("events");
 
         if let Some(event_id) = provider_event_id {
             segments.push(event_id);
@@ -1144,6 +1147,19 @@ mod tests {
     #[test]
     fn deterministic_google_event_id_uses_action_id() {
         assert_eq!("kairosaction42", google_event_id_for_action(42));
+    }
+
+    #[test]
+    fn google_calendar_event_url_uses_calendar_id_as_single_path_segment() {
+        let url = google_calendar_event_url("li.private0@gmail.com", Some("kairosaction42"))
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            "https://www.googleapis.com/calendar/v3/calendars/li.private0@gmail.com/events/kairosaction42",
+            url
+        );
+        assert!(!url.contains("calendars//"));
     }
 
     async fn test_pool() -> SqlitePool {
