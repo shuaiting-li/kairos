@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -799,8 +802,10 @@ fn collect_gmail_mime(payload: &GmailPayload, parsed: &mut ParsedGmailMime) -> R
 }
 
 fn decode_gmail_body_data(data: &str) -> Result<String, String> {
+    let data = data.trim();
     let bytes = URL_SAFE_NO_PAD
-        .decode(data.trim())
+        .decode(data)
+        .or_else(|_| URL_SAFE.decode(data))
         .map_err(|error| format!("Gmail message body data was not valid base64url: {error}"))?;
 
     Ok(String::from_utf8_lossy(&bytes).to_string())
@@ -1173,6 +1178,11 @@ mod tests {
 
         assert_eq!("Hello Kairos world", parsed.plain_text_body);
         assert!(parsed.html_body.unwrap().contains("<b>Kairos</b>"));
+    }
+
+    #[test]
+    fn decoder_accepts_padded_gmail_base64url_body() {
+        assert_eq!("Hi", decode_gmail_body_data("SGk=").unwrap());
     }
 
     #[test]

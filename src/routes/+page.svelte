@@ -397,6 +397,10 @@
     }).format(date);
   }
 
+  function formatSyncDateTime(value: string | null, emptyLabel: string) {
+    return value ? formatDateTime(value) : emptyLabel;
+  }
+
   function actionTime(action: PendingAction) {
     return action.kind === "event"
       ? `${formatDateTime(action.startAt)} - ${formatTime(action.endAt)}`
@@ -862,11 +866,15 @@
                             <dl class="mt-2 grid gap-1 text-xs text-zinc-600">
                               <div class="flex justify-between gap-3">
                                 <dt>Last sync</dt>
-                                <dd class="text-right text-zinc-900">{formatDateTime(status.lastSuccessfulSyncAt)}</dd>
+                                <dd class="text-right text-zinc-900">
+                                  {formatSyncDateTime(status.lastSuccessfulSyncAt, "Not synced")}
+                                </dd>
                               </div>
                               <div class="flex justify-between gap-3">
                                 <dt>Last attempt</dt>
-                                <dd class="text-right text-zinc-900">{formatDateTime(status.lastAttemptedSyncAt)}</dd>
+                                <dd class="text-right text-zinc-900">
+                                  {formatSyncDateTime(status.lastAttemptedSyncAt, "No attempts")}
+                                </dd>
                               </div>
                               <div class="flex justify-between gap-3">
                                 <dt>Cursor</dt>
