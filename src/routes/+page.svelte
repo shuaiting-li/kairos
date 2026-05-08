@@ -9,7 +9,8 @@
 
   type PendingAction = {
     id: number;
-    emailId: number;
+    emailId: number | null;
+    providerEmailId: number | null;
     kind: "event" | "task";
     title: string;
     summary: string;
@@ -96,6 +97,7 @@
     recentEmails: SourceEmailSummary[];
     providerEmails: ProviderEmailSummary[];
     gmailSyncStatuses: GmailSyncStatusSummary[];
+    gmailAnalysisStatuses: GmailAnalysisStatusSummary[];
     providerCalendars: ProviderCalendarSummary[];
     providerCalendarEvents: ProviderCalendarEventSummary[];
   };
@@ -141,6 +143,27 @@
     backgroundEnabled: boolean;
   };
 
+  type GmailAnalysisStatusSummary = {
+    accountId: number;
+    unprocessedCount: number;
+    analyzedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    lastAnalyzedAt: string | null;
+    lastError: string | null;
+  };
+
+  type GmailAnalysisResult = {
+    accountId: number;
+    model: string;
+    emailsConsidered: number;
+    analyzed: number;
+    skipped: number;
+    failed: number;
+    actionsCreated: number;
+    analyzedAt: string;
+  };
+
   type CalendarTarget = {
     accountId: number;
     providerCalendarId: string;
@@ -173,6 +196,7 @@
     recentEmails: [],
     providerEmails: [],
     gmailSyncStatuses: [],
+    gmailAnalysisStatuses: [],
     providerCalendars: [],
     providerCalendarEvents: [],
   });
@@ -186,6 +210,7 @@
   let isAccountBusy = $state(false);
   let syncingAccountId = $state<number | null>(null);
   let syncingCalendarAccountId = $state<number | null>(null);
+  let analyzingGmailAccountId = $state<number | null>(null);
   let gmailSyncScope = $state<GmailSyncScope>("inbox");
   let selectedCalendarByActionId = $state<Record<number, string>>({});
   let calendarConflictsByActionId = $state<Record<number, CalendarConflict[]>>({});
@@ -367,6 +392,26 @@
     }
   }
 
+  async function analyzeGmail(accountId: number) {
+    analyzingGmailAccountId = accountId;
+    errorMessage = null;
+    notice = null;
+
+    try {
+      const result = await invoke<GmailAnalysisResult>("analyze_gmail_account", {
+        accountId,
+        limit: 25,
+      });
+
+      await refresh();
+      notice = `Analyzed ${result.emailsConsidered} Gmail messages with ${result.model}: ${result.actionsCreated} actions created, ${result.skipped} skipped, ${result.failed} failed.`;
+    } catch (error) {
+      errorMessage = messageFrom(error);
+    } finally {
+      analyzingGmailAccountId = null;
+    }
+  }
+
   function loadDeadlineSample() {
     sender = "maya@example.com";
     subject = "Budget review";
@@ -490,6 +535,19 @@
     return dashboard.gmailSyncStatuses
       .filter((status) => status.accountId === accountId)
       .sort((left, right) => Number(left.scope === "all_email") - Number(right.scope === "all_email"));
+  }
+
+  function gmailAnalysisStatusForAccount(accountId: number) {
+    return dashboard.gmailAnalysisStatuses.find((status) => status.accountId === accountId) ?? null;
+  }
+
+  function accountWorkBusy() {
+    return (
+      isAccountBusy ||
+      syncingAccountId !== null ||
+      syncingCalendarAccountId !== null ||
+      analyzingGmailAccountId !== null
+    );
   }
 
   function syncScopeButtonClass(scope: GmailSyncScope) {
@@ -623,7 +681,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+          disabled={isBusy || accountWorkBusy()}
           onclick={refresh}
         >
           Refresh
@@ -631,7 +689,7 @@
         <button
           class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           type="button"
-          disabled={isBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+          disabled={isBusy || accountWorkBusy()}
           onclick={resetDemoData}
         >
           Clear
@@ -809,7 +867,7 @@
             <button
               class="w-full rounded-md bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
               type="button"
-              disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+              disabled={accountWorkBusy()}
               onclick={() => void connectGoogle()}
             >
               {isAccountBusy ? "Connecting" : "Connect Google"}
@@ -893,6 +951,55 @@
                       </div>
                     {/if}
                   </div>
+
+                  <div class="mt-3 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2">
+                    <div class="flex items-center justify-between gap-3">
+                      <p class="text-xs font-medium uppercase tracking-normal text-zinc-500">Gemini Analysis</p>
+                      {#if gmailAnalysisStatusForAccount(account.id)}
+                        <span class="text-xs font-medium text-zinc-600">
+                          {gmailAnalysisStatusForAccount(account.id)?.unprocessedCount ?? 0} queued
+                        </span>
+                      {:else}
+                        <span class="text-xs font-medium text-zinc-600">No Gmail rows</span>
+                      {/if}
+                    </div>
+
+                    {#if gmailAnalysisStatusForAccount(account.id)}
+                      <dl class="mt-2 grid gap-1 text-xs text-zinc-600">
+                        <div class="flex justify-between gap-3">
+                          <dt>Analyzed</dt>
+                          <dd class="text-right text-zinc-900">
+                            {gmailAnalysisStatusForAccount(account.id)?.analyzedCount ?? 0}
+                          </dd>
+                        </div>
+                        <div class="flex justify-between gap-3">
+                          <dt>Skipped</dt>
+                          <dd class="text-right text-zinc-900">
+                            {gmailAnalysisStatusForAccount(account.id)?.skippedCount ?? 0}
+                          </dd>
+                        </div>
+                        <div class="flex justify-between gap-3">
+                          <dt>Failed</dt>
+                          <dd class="text-right text-zinc-900">
+                            {gmailAnalysisStatusForAccount(account.id)?.failedCount ?? 0}
+                          </dd>
+                        </div>
+                        <div class="flex justify-between gap-3">
+                          <dt>Last analysis</dt>
+                          <dd class="text-right text-zinc-900">
+                            {formatSyncDateTime(gmailAnalysisStatusForAccount(account.id)?.lastAnalyzedAt ?? null, "Not analyzed")}
+                          </dd>
+                        </div>
+                      </dl>
+                      {#if gmailAnalysisStatusForAccount(account.id)?.lastError}
+                        <p class="mt-2 break-words rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700">
+                          {gmailAnalysisStatusForAccount(account.id)?.lastError}
+                        </p>
+                      {/if}
+                    {:else}
+                      <p class="mt-2 text-sm text-zinc-600">Sync Gmail before running Gemini analysis.</p>
+                    {/if}
+                  </div>
                 {/if}
 
                 {#if needsCalendarReconnect(account)}
@@ -908,7 +1015,7 @@
                       class={syncScopeButtonClass("inbox")}
                       type="button"
                       aria-pressed={gmailSyncScope === "inbox"}
-                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      disabled={accountWorkBusy()}
                       onclick={() => (gmailSyncScope = "inbox")}
                     >
                       Inbox
@@ -917,7 +1024,7 @@
                       class={syncScopeButtonClass("allEmail")}
                       type="button"
                       aria-pressed={gmailSyncScope === "allEmail"}
-                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      disabled={accountWorkBusy()}
                       onclick={() => (gmailSyncScope = "allEmail")}
                     >
                       All email
@@ -929,7 +1036,7 @@
                   <button
                     class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                     type="button"
-                    disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                    disabled={accountWorkBusy()}
                     onclick={() => void disconnectGoogle(account.id)}
                   >
                     Disconnect
@@ -938,7 +1045,7 @@
                     <button
                       class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                       type="button"
-                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      disabled={accountWorkBusy()}
                       onclick={() => void connectGoogle()}
                     >
                       {isAccountBusy ? "Reconnecting" : "Reconnect Google"}
@@ -947,7 +1054,7 @@
                     <button
                       class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                       type="button"
-                      disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                      disabled={accountWorkBusy()}
                       onclick={() => void syncGoogleCalendars(account.id)}
                     >
                       {syncingCalendarAccountId === account.id ? "Syncing" : "Sync Calendars"}
@@ -956,11 +1063,21 @@
                   <button
                     class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
                     type="button"
-                    disabled={isAccountBusy || syncingAccountId !== null || syncingCalendarAccountId !== null}
+                    disabled={accountWorkBusy()}
                     onclick={() => void syncGmail(account.id)}
                   >
                     {syncingAccountId === account.id ? "Syncing" : "Sync Gmail"}
                   </button>
+                  {#if hasGoogleScope(account, GOOGLE_GMAIL_READONLY_SCOPE)}
+                    <button
+                      class="rounded-md bg-zinc-950 px-3 py-2 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+                      type="button"
+                      disabled={accountWorkBusy()}
+                      onclick={() => void analyzeGmail(account.id)}
+                    >
+                      {analyzingGmailAccountId === account.id ? "Analyzing" : "Analyze Gmail"}
+                    </button>
+                  {/if}
                 </div>
               </article>
             {/each}
