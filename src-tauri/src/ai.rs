@@ -1,7 +1,7 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::Duration};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{FromRow, SqlitePool};
@@ -12,6 +12,9 @@ const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const GEMINI_MODEL_ENV: &str = "KAIROS_GEMINI_MODEL";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash-lite";
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const GEMINI_HTTP_TIMEOUT_SECS: u64 = 45;
+const GEMINI_MAX_ATTEMPTS: usize = 3;
+const GEMINI_RETRY_BACKOFF_MS: u64 = 750;
 const GMAIL_ANALYSIS_DEFAULT_LIMIT: u32 = 25;
 const GMAIL_ANALYSIS_MAX_LIMIT: u32 = 25;
 const MAX_PROMPT_BODY_CHARS: usize = 12_000;
@@ -634,6 +637,21 @@ fn generate_content_url(model: &str) -> String {
     format!("{GEMINI_API_BASE_URL}/{model}:generateContent")
 }
 
+fn should_retry_gemini_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn gemini_retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(GEMINI_RETRY_BACKOFF_MS * attempt as u64)
+}
+
 fn parse_gemini_generate_content_response(
     response: GeminiGenerateContentResponse,
 ) -> Result<GeminiAnalysisOutput, String> {
@@ -679,6 +697,7 @@ impl GeminiHttpClient {
     fn new(config: GeminiConfig) -> Result<Self, String> {
         Ok(Self {
             http_client: Client::builder()
+                .timeout(Duration::from_secs(GEMINI_HTTP_TIMEOUT_SECS))
                 .build()
                 .map_err(|error| format!("Failed to build Gemini HTTP client: {error}"))?,
             config,
@@ -696,26 +715,46 @@ impl GeminiClient for GeminiHttpClient {
         prompt: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<GeminiAnalysisOutput, String>> + Send + 'a>> {
         Box::pin(async move {
-            let response = self
-                .http_client
-                .post(generate_content_url(&self.config.model))
-                .header("x-goog-api-key", &self.config.api_key)
-                .json(&build_generate_content_request(prompt))
-                .send()
-                .await
-                .map_err(|error| format!("Failed to call Gemini: {error}"))?;
-            let status = response.status();
+            for attempt in 1..=GEMINI_MAX_ATTEMPTS {
+                let response = self
+                    .http_client
+                    .post(generate_content_url(&self.config.model))
+                    .header("x-goog-api-key", &self.config.api_key)
+                    .json(&build_generate_content_request(prompt))
+                    .send()
+                    .await;
 
-            if !status.is_success() {
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error)
+                        if attempt < GEMINI_MAX_ATTEMPTS
+                            && (error.is_timeout() || error.is_connect()) =>
+                    {
+                        tokio::time::sleep(gemini_retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(format!("Failed to call Gemini: {error}")),
+                };
+                let status = response.status();
+
+                if status.is_success() {
+                    let response = response
+                        .json::<GeminiGenerateContentResponse>()
+                        .await
+                        .map_err(|error| format!("Failed to parse Gemini response: {error}"))?;
+
+                    return parse_gemini_generate_content_response(response);
+                }
+
+                if attempt < GEMINI_MAX_ATTEMPTS && should_retry_gemini_status(status) {
+                    tokio::time::sleep(gemini_retry_backoff(attempt)).await;
+                    continue;
+                }
+
                 return Err(format!("Gemini request failed: HTTP status {status}"));
             }
 
-            let response = response
-                .json::<GeminiGenerateContentResponse>()
-                .await
-                .map_err(|error| format!("Failed to parse Gemini response: {error}"))?;
-
-            parse_gemini_generate_content_response(response)
+            Err("Gemini request failed after retry attempts.".to_string())
         })
     }
 }
@@ -965,6 +1004,14 @@ mod tests {
         assert!(payload.contains("classification"));
         assert!(!payload.contains("test-key"));
         assert!(!payload.contains(GEMINI_API_KEY_ENV));
+    }
+
+    #[test]
+    fn gemini_retries_only_transient_http_statuses() {
+        assert!(should_retry_gemini_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(should_retry_gemini_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!should_retry_gemini_status(StatusCode::BAD_REQUEST));
+        assert!(!should_retry_gemini_status(StatusCode::UNAUTHORIZED));
     }
 
     #[test]
