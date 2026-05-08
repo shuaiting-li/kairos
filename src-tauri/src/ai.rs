@@ -10,7 +10,7 @@ use crate::models::{GeneratedAction, GmailAnalysisResult, GmailAnalysisStatusSum
 
 const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const GEMINI_MODEL_ENV: &str = "KAIROS_GEMINI_MODEL";
-const DEFAULT_GEMINI_MODEL: &str = "gemini-3.1-flash-lite";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash-lite";
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const GMAIL_ANALYSIS_DEFAULT_LIMIT: u32 = 25;
 const GMAIL_ANALYSIS_MAX_LIMIT: u32 = 25;

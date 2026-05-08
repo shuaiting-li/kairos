@@ -1,71 +1,57 @@
 # Kairos
 
-Kairos is an alpha-stage desktop sidecar for turning email context into
-calendar-ready actions. It is designed to work alongside Gmail, Outlook, Google
-Calendar, and Microsoft Calendar instead of replacing them.
+Kairos is an alpha-stage Tauri desktop app that turns email context into
+reviewable scheduling actions. It keeps provider integrations and secrets in
+the Rust backend, stores local working data in SQLite, and requires the user to
+approve calendar writes.
 
-The current alpha proves the local approval workflow and secure Google account
-foundation. It can connect a Google account, manually sync recent Gmail
-metadata, detect simple scheduling signals from manually entered email text, and
-let the user approve or decline local schedule items.
+Latest prerelease:
+[v0.5.0-alpha.1](https://github.com/shuaiting-li/kairos/releases/tag/v0.5.0-alpha.1)
 
-## Current Status
-
-Latest prerelease: [v0.3.0-alpha.1](https://github.com/shuaiting-li/kairos/releases/tag/v0.3.0-alpha.1)
+Current development branch: `feature/gemini-llm-engine`, targeting
+`v0.6.0-alpha.1`.
 
 Kairos is not production-ready. The current build is intended for local
 development, security review, and early product validation.
 
-Implemented:
+## What Works
 
-- Manual email intake in the desktop app.
-- Deterministic local extraction for basic meetings and deadlines.
+- Manual local email intake with deterministic event/task extraction.
 - Pending action review with approve and decline flows.
-- Local SQLite persistence for source emails, pending actions, and approved
-  schedule items.
+- Local SQLite persistence for source emails, synced provider email, calendar
+  context, pending actions, and approved schedule items.
 - Google OAuth account connection with Authorization Code + PKCE loopback flow.
-- Secure Google token storage in the OS keychain.
-- Manual Gmail read-only sync for connected Google accounts.
-- Gmail sync source selection: Inbox by default, or All email.
-- Gmail metadata/snippet storage and recent synced Gmail display.
+- Secure Google OAuth token storage in the OS keychain.
+- Gmail readonly ingestion with manual sync and background Inbox polling.
+- Gmail `historyId` incremental sync after the initial bounded sync.
+- Local Gmail body, header, label, and attachment-metadata storage for analysis.
+- Google Calendar sync for a rolling local context window.
+- Approved event actions can be written to selected writable Google calendars.
+- Manual Gemini analysis of newest unprocessed synced Gmail rows.
+- Gemini-created pending actions link back to provider email rows.
 
-Not implemented yet:
+## Not Yet Implemented
 
-- Background Gmail polling.
 - Outlook or Microsoft account connection.
-- Gmail body ingestion, attachments, or raw API response storage.
-- Claude-backed extraction from synced provider email.
-- Google Calendar or Microsoft Calendar reads/writes.
-- Calendar conflict detection.
-- Multi-account routing or account switching in scheduling flows.
-
-## Product Direction
-
-The intended product is a sidecar AI secretary:
-
-1. Read email context from connected provider accounts.
-2. Identify meetings, deadlines, tasks, and scheduling intent.
-3. Present suggested actions for user approval.
-4. Write approved events or tasks back to native calendars.
-
-The core rule is that Kairos should prepare actions, but the user stays in
-control. Calendar writes should require approval unless the user explicitly
-configures otherwise in a future version.
+- Gmail archiving or inbox mutation. This requires a future Gmail modify scope.
+- Automatic/background LLM analysis.
+- Attachment content download or document parsing.
+- Edit-before-approve for pending actions.
+- Native notifications, tray badges, autostart, code signing, notarisation, or
+  auto-update.
+- Production OAuth consent-screen verification work.
 
 ## Privacy And Security
 
-Kairos currently keeps provider integrations intentionally narrow.
-
-- OAuth tokens are stored in the OS keychain.
-- Tokens are not stored in SQLite, frontend state, logs, command responses, or
-  committed files.
-- SQLite stores non-secret Google account metadata such as provider, Google
-  subject ID, email, scopes, token expiry, and keychain lookup key.
-- Gmail sync stores message metadata and snippets only:
-  sender, subject, snippet, Gmail message ID, Gmail thread ID, received time,
-  and sync time.
-- Gmail full bodies, attachments, raw API responses, access tokens, and refresh
-  tokens are not stored.
+- OAuth tokens live in the OS keychain.
+- OAuth tokens are not stored in SQLite, frontend state, logs, command
+  responses, or committed files.
+- SQLite stores non-secret account metadata, synced Gmail content needed for
+  local analysis, calendar metadata/events, sync state, and analysis metadata.
+- Gmail attachment bytes, raw Gmail API responses, raw RFC822 messages, and
+  provider tokens are not stored.
+- The Gemini API key is read from the environment by the Rust backend only.
+- Raw Gemini prompts and raw model responses are not stored.
 - Disconnecting a Google account removes the local account row and deletes the
   associated keychain token.
 
@@ -73,18 +59,9 @@ On macOS, Keychain may prompt before Kairos can read stored OAuth credentials.
 Choosing "Always Allow" for the local app binary reduces repeated prompts during
 development.
 
-## Installation
-
-For end users testing the current macOS alpha, download the DMG from the latest
-GitHub prerelease:
-
-- [Kairos releases](https://github.com/shuaiting-li/kairos/releases)
-
-The current release asset is built for Apple Silicon macOS.
-
 ## Development Setup
 
-### Prerequisites
+Prerequisites:
 
 - Rust, installed with [rustup](https://rustup.rs/)
 - Node.js 22 or newer
@@ -97,21 +74,24 @@ Install dependencies:
 pnpm install --frozen-lockfile
 ```
 
-### Google OAuth For Local Testing
+## Local Configuration
 
-Create a Google OAuth client with application type `Desktop app`, then provide
-the credentials through local environment variables:
+Create a Google OAuth client with application type `Desktop app`, then keep the
+credentials in an ignored local env file such as `.env`:
 
 ```bash
 KAIROS_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+KAIROS_GOOGLE_CLIENT_SECRET=your-desktop-client-secret-if-required
+GEMINI_API_KEY=your-gemini-api-key
+KAIROS_GEMINI_MODEL=gemini-2.5-flash-lite
 ```
 
-`KAIROS_GOOGLE_CLIENT_SECRET` is required for some Google Desktop OAuth clients.
-Add it to your local `.env` with the client secret value when your client
-requires it. Keep these values in an ignored local file such as `.env`; never
-commit real OAuth credentials.
+`KAIROS_GEMINI_MODEL` is optional. If omitted, Kairos uses
+`gemini-2.5-flash-lite`, the current stable Flash-Lite model documented by
+Google. Use the override for local testing of preview models such as
+`gemini-3-flash-preview`.
 
-Before running the app locally:
+Load local env vars before starting the app:
 
 ```bash
 set -a
@@ -120,17 +100,20 @@ set +a
 pnpm tauri dev
 ```
 
-Required Google scopes are requested during connection:
+Requested Google scopes:
 
 - `openid`
 - `email`
 - `profile`
 - `https://www.googleapis.com/auth/gmail.readonly`
+- `https://www.googleapis.com/auth/calendar.calendarlist.readonly`
 - `https://www.googleapis.com/auth/calendar.events`
 
-Calendar events scope is requested now so the connected account is ready for the
-future calendar-write iteration. The current alpha does not write calendar
-events.
+If an older connected Google account is missing a required scope, reconnect the
+account from the dashboard.
+
+Never commit `.env`, real OAuth credentials, Gemini API keys, access tokens,
+refresh tokens, or keychain payloads.
 
 ## Common Commands
 
@@ -162,34 +145,52 @@ Build the desktop app:
 pnpm tauri build
 ```
 
-On macOS, the build outputs an `.app` bundle and `.dmg` installer under
+On macOS, build output is written under
 `src-tauri/target/release/bundle/`.
 
 ## Architecture
 
-Kairos uses Tauri to keep provider API calls, SQLite access, and secure token
-handling in Rust. The Svelte frontend renders the dashboard and calls Rust
-commands through Tauri.
+Kairos uses Tauri to keep provider API calls, SQLite access, background work,
+Gemini calls, and secure token handling in Rust. The Svelte frontend renders the
+dashboard and calls Rust commands through Tauri.
 
 ```text
 src/                     SvelteKit frontend
 src/routes/+page.svelte  Main dashboard
 src-tauri/src/           Rust backend
+src-tauri/src/ai.rs      Gemini analysis client and Gmail analysis pipeline
+src-tauri/src/calendar.rs
+                         Google Calendar sync, writes, and conflict checks
 src-tauri/src/commands.rs
                          Tauri command handlers
 src-tauri/src/db.rs      SQLite setup and migrations
-src-tauri/src/oauth.rs   Google OAuth, keychain token storage, token refresh
-src-tauri/src/email.rs   Gmail metadata sync and provider email persistence
-src-tauri/src/extractor.rs
-                         Local deterministic scheduling extraction
+src-tauri/src/email.rs   Gmail sync, MIME parsing, and provider email storage
+src-tauri/src/oauth.rs   Google OAuth, keychain storage, token refresh
+src-tauri/src/scheduler.rs
+                         Background Gmail polling
 ```
 
 SQLite data is stored in the platform app-data directory for
 `com.shuaiting.kairos`.
 
+## Manual Smoke Test
+
+1. Load `.env` and start the app with `pnpm tauri dev`.
+2. Connect or reconnect Google so Gmail and Calendar scopes are granted.
+3. Sync Gmail and confirm recent messages appear.
+4. Sync calendars and confirm local calendar context appears.
+5. Click **Analyze Gmail**.
+6. Confirm scheduling email creates pending actions and newsletters/noise are
+   skipped.
+7. Approve an event into a writable Google Calendar and verify it appears in
+   Google Calendar.
+8. Inspect SQLite only if needed to confirm secrets, raw model responses, raw
+   provider responses, and attachment bytes are absent.
+
 ## Release Process
 
-The project currently uses alpha prereleases:
+The project currently uses alpha prereleases. Before merging or tagging a
+release, run:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -215,18 +216,19 @@ Then tag and publish a GitHub prerelease with the generated DMG attached.
 
 Near-term work:
 
-- Pagination or expanded browsing for synced Gmail rows.
-- Background Gmail polling with explicit sync state.
-- Claude-backed extraction from synced email metadata and selected content.
-- Calendar read/write integration after approval.
-- Microsoft OAuth and Graph support.
+- Validate and release the Gemini Gmail analysis iteration.
+- Add explicit retry/reprocess controls for failed analysis rows.
+- Add Gmail archiving after adding a Gmail modify scope.
+- Add edit-before-approve for pending actions.
+- Add automatic/background LLM analysis behind an explicit user setting.
+- Add Microsoft OAuth, Outlook mail sync, and Microsoft Calendar support.
 
 Longer-term work:
 
 - Cross-account scheduling intelligence.
-- Conflict detection and time-slot suggestions.
+- Time-slot suggestions and user preference learning.
 - Attachment deadline extraction.
-- User preference learning.
+- Native notifications, tray badges, autostart, signing, and notarisation.
 
 See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [FEATURES.md](FEATURES.md)
 for the broader product plan.
@@ -234,8 +236,8 @@ for the broader product plan.
 ## Contributing
 
 This repository is in early solo-development mode. Keep changes small, focused,
-and easy to review. Run the most relevant checks before handing off a change, and
-do not commit secrets or generated local credentials.
+and easy to review. Run the most relevant checks before handing off a change,
+make atomic commits, and do not commit secrets or generated local credentials.
 
 ## License
 
