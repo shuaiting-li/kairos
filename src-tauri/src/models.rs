@@ -77,7 +77,8 @@ pub struct ProviderEmailSummary {
 #[serde(rename_all = "camelCase")]
 pub struct PendingAction {
     pub id: i64,
-    pub email_id: i64,
+    pub email_id: Option<i64>,
+    pub provider_email_id: Option<i64>,
     pub kind: String,
     pub title: String,
     pub summary: String,
@@ -151,6 +152,7 @@ pub struct DashboardData {
     pub recent_emails: Vec<SourceEmailSummary>,
     pub provider_emails: Vec<ProviderEmailSummary>,
     pub gmail_sync_statuses: Vec<GmailSyncStatusSummary>,
+    pub gmail_analysis_statuses: Vec<GmailAnalysisStatusSummary>,
     pub provider_calendars: Vec<ProviderCalendarSummary>,
     pub provider_calendar_events: Vec<ProviderCalendarEventSummary>,
 }
@@ -236,6 +238,31 @@ pub struct GmailSyncStatusSummary {
     pub last_error: Option<String>,
     pub last_sync_mode: Option<String>,
     pub background_enabled: bool,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailAnalysisStatusSummary {
+    pub account_id: i64,
+    pub unprocessed_count: i64,
+    pub analyzed_count: i64,
+    pub skipped_count: i64,
+    pub failed_count: i64,
+    pub last_analyzed_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailAnalysisResult {
+    pub account_id: i64,
+    pub model: String,
+    pub emails_considered: usize,
+    pub analyzed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub actions_created: usize,
+    pub analyzed_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -16,7 +16,8 @@ const MIGRATIONS: &[&str] = &[
     );",
     "CREATE TABLE IF NOT EXISTS pending_actions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        email_id INTEGER NOT NULL REFERENCES source_emails(id) ON DELETE CASCADE,
+        email_id INTEGER REFERENCES source_emails(id) ON DELETE CASCADE,
+        provider_email_id INTEGER REFERENCES provider_emails(id) ON DELETE CASCADE,
         kind TEXT NOT NULL CHECK (kind IN ('event', 'task')),
         title TEXT NOT NULL,
         summary TEXT NOT NULL,
@@ -29,7 +30,11 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT,
         approved_at TEXT,
-        declined_at TEXT
+        declined_at TEXT,
+        CHECK (
+            (email_id IS NOT NULL AND provider_email_id IS NULL)
+            OR (email_id IS NULL AND provider_email_id IS NOT NULL)
+        )
     );",
     "CREATE TABLE IF NOT EXISTS schedule_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,6 +105,24 @@ const MIGRATIONS: &[&str] = &[
     );",
     "CREATE INDEX IF NOT EXISTS idx_provider_email_sync_state_account
         ON provider_email_sync_state(account_id);",
+    "CREATE TABLE IF NOT EXISTS provider_email_analysis (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        provider_email_id INTEGER NOT NULL UNIQUE REFERENCES provider_emails(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN ('unprocessed', 'analyzed', 'skipped', 'failed')),
+        model TEXT NOT NULL,
+        classification TEXT,
+        confidence REAL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        total_tokens INTEGER,
+        actions_created INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        analyzed_at TEXT
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_email_analysis_status
+        ON provider_email_analysis(status, updated_at);",
     "CREATE TABLE IF NOT EXISTS provider_calendars (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -170,6 +193,14 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
+    ensure_pending_action_provider_origin(pool).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_pending_actions_status_created
+         ON pending_actions(status, created_at);",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
     ensure_provider_email_columns(pool).await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_provider_emails_message_id
@@ -181,6 +212,98 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     ensure_schedule_item_provider_columns(pool).await?;
 
     Ok(())
+}
+
+async fn ensure_pending_action_provider_origin(pool: &SqlitePool) -> Result<(), String> {
+    let rows = sqlx::query("PRAGMA table_info(pending_actions)")
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let provider_email_column_exists = rows.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .map(|name| name == "provider_email_id")
+            .unwrap_or(false)
+    });
+    let email_id_is_required = rows
+        .iter()
+        .find_map(|row| match row.try_get::<String, _>("name") {
+            Ok(name) if name == "email_id" => row.try_get::<i64, _>("notnull").ok(),
+            _ => None,
+        })
+        .unwrap_or(0)
+        != 0;
+
+    if provider_email_column_exists && !email_id_is_required {
+        return Ok(());
+    }
+
+    let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
+
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| error.to_string())?;
+    let migration_result = async {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS pending_actions_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_id INTEGER REFERENCES source_emails(id) ON DELETE CASCADE,
+                provider_email_id INTEGER REFERENCES provider_emails(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('event', 'task')),
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                start_at TEXT,
+                end_at TEXT,
+                deadline_at TEXT,
+                location TEXT,
+                source_excerpt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'declined')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT,
+                approved_at TEXT,
+                declined_at TEXT,
+                CHECK (
+                    (email_id IS NOT NULL AND provider_email_id IS NULL)
+                    OR (email_id IS NULL AND provider_email_id IS NOT NULL)
+                )
+            );",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "INSERT INTO pending_actions_new (
+                id, email_id, provider_email_id, kind, title, summary,
+                start_at, end_at, deadline_at, location, source_excerpt,
+                status, created_at, updated_at, approved_at, declined_at
+            )
+            SELECT
+                id, email_id, NULL, kind, title, summary,
+                start_at, end_at, deadline_at, location, source_excerpt,
+                status, created_at, updated_at, approved_at, declined_at
+            FROM pending_actions;",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query("DROP TABLE pending_actions")
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("ALTER TABLE pending_actions_new RENAME TO pending_actions")
+            .execute(&mut *connection)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    .await;
+
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    migration_result
 }
 
 async fn ensure_provider_email_columns(pool: &SqlitePool) -> Result<(), String> {
@@ -396,6 +519,121 @@ mod tests {
         assert!(provider_email_columns.contains(&"plain_text_body".to_string()));
         assert!(provider_email_columns.contains(&"attachment_metadata_json".to_string()));
         assert!(provider_email_columns.contains(&"history_id".to_string()));
+    }
+
+    #[tokio::test]
+    async fn migrations_create_provider_email_analysis_and_provider_action_origin() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let analysis_table: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM sqlite_master
+             WHERE type = 'table' AND name = 'provider_email_analysis'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pending_action_columns = sqlx::query("PRAGMA table_info(pending_actions)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let provider_email_column_exists = pending_action_columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .map(|name| name == "provider_email_id")
+                .unwrap_or(false)
+        });
+        let email_id_notnull = pending_action_columns
+            .iter()
+            .find_map(|row| match row.try_get::<String, _>("name") {
+                Ok(name) if name == "email_id" => row.try_get::<i64, _>("notnull").ok(),
+                _ => None,
+            })
+            .unwrap_or(1);
+
+        assert_eq!(1, analysis_table.0);
+        assert!(provider_email_column_exists);
+        assert_eq!(0, email_id_notnull);
+    }
+
+    #[tokio::test]
+    async fn migrations_upgrade_legacy_pending_actions_without_provider_origin() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE source_emails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                received_at TEXT,
+                source_excerpt TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE pending_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_id INTEGER NOT NULL REFERENCES source_emails(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('event', 'task')),
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                start_at TEXT,
+                end_at TEXT,
+                deadline_at TEXT,
+                location TEXT,
+                source_excerpt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'declined')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT,
+                approved_at TEXT,
+                declined_at TEXT
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO source_emails (sender, subject, body, source_excerpt)
+             VALUES ('alex@example.com', 'Coffee', 'Coffee tomorrow?', 'Coffee tomorrow?')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pending_actions (email_id, kind, title, summary, source_excerpt)
+             VALUES (1, 'event', 'Coffee', 'Detected meeting.', 'Coffee tomorrow?')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let row: (i64, Option<i64>, String) = sqlx::query_as(
+            "SELECT email_id, provider_email_id, title
+             FROM pending_actions
+             WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(1, row.0);
+        assert_eq!(None, row.1);
+        assert_eq!("Coffee", row.2);
     }
 
     #[tokio::test]

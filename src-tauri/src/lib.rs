@@ -29,6 +29,7 @@ pub fn run() {
             commands::connect_google_account,
             commands::disconnect_google_account,
             commands::sync_gmail_account,
+            commands::analyze_gmail_account,
             commands::sync_google_calendars,
             commands::check_calendar_conflicts,
         ])

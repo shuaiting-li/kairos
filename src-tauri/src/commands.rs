@@ -3,11 +3,11 @@ use sqlx::SqlitePool;
 use tauri::State;
 
 use crate::{
-    calendar, email, extractor,
+    ai, calendar, email, extractor,
     models::{
         AccountSummary, CalendarConflict, CalendarSyncResult, CalendarTarget, DashboardData,
-        EmailInput, GmailSyncResult, GmailSyncScope, PendingAction, ScheduleItem,
-        SourceEmailSummary,
+        EmailInput, GmailAnalysisResult, GmailSyncResult, GmailSyncScope, PendingAction,
+        ScheduleItem, SourceEmailSummary,
     },
     oauth,
     state::AppState,
@@ -270,6 +270,15 @@ pub async fn sync_gmail_account(
 }
 
 #[tauri::command]
+pub async fn analyze_gmail_account(
+    state: State<'_, AppState>,
+    account_id: i64,
+    limit: Option<u32>,
+) -> Result<GmailAnalysisResult, String> {
+    ai::analyze_gmail_account(&state.pool, account_id, limit).await
+}
+
+#[tauri::command]
 pub async fn sync_google_calendars(
     state: State<'_, AppState>,
     account_id: i64,
@@ -289,7 +298,7 @@ pub async fn check_calendar_conflicts(
 async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String> {
     let pending_actions = sqlx::query_as::<_, PendingAction>(
         "SELECT
-            id, email_id, kind, title, summary, start_at, end_at, deadline_at,
+            id, email_id, provider_email_id, kind, title, summary, start_at, end_at, deadline_at,
             location, source_excerpt, status, created_at
          FROM pending_actions
          WHERE status = 'pending'
@@ -320,6 +329,7 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
     .map_err(|error| error.to_string())?;
     let provider_emails = email::recent_provider_emails(pool).await?;
     let gmail_sync_statuses = email::gmail_sync_statuses(pool).await?;
+    let gmail_analysis_statuses = ai::gmail_analysis_statuses(pool).await?;
     let provider_calendars = calendar::provider_calendars(pool).await?;
     let provider_calendar_events = calendar::recent_provider_calendar_events(pool).await?;
 
@@ -329,6 +339,7 @@ async fn load_dashboard_data(pool: &SqlitePool) -> Result<DashboardData, String>
         recent_emails,
         provider_emails,
         gmail_sync_statuses,
+        gmail_analysis_statuses,
         provider_calendars,
         provider_calendar_events,
     })
@@ -350,7 +361,7 @@ async fn pending_actions_by_ids(
 async fn pending_action_by_id(pool: &SqlitePool, action_id: i64) -> Result<PendingAction, String> {
     sqlx::query_as::<_, PendingAction>(
         "SELECT
-            id, email_id, kind, title, summary, start_at, end_at, deadline_at,
+            id, email_id, provider_email_id, kind, title, summary, start_at, end_at, deadline_at,
             location, source_excerpt, status, created_at
          FROM pending_actions
          WHERE id = ?1",
