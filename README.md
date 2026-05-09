@@ -84,12 +84,19 @@ KAIROS_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
 KAIROS_GOOGLE_CLIENT_SECRET=your-desktop-client-secret-if-required
 GEMINI_API_KEY=your-gemini-api-key
 KAIROS_GEMINI_MODEL=gemini-2.5-flash-lite
+KAIROS_GEMINI_DEBUG_OUTPUT=0
 ```
 
 `KAIROS_GEMINI_MODEL` is optional. If omitted, Kairos uses
 `gemini-2.5-flash-lite`, the current stable Flash-Lite model documented by
 Google. Use the override for local testing of preview models such as
 `gemini-3-flash-preview`.
+
+Set `KAIROS_GEMINI_DEBUG_OUTPUT=1` only for local debugging. It prints parsed
+Gemini analysis JSON and token usage to the backend console after each
+successful email request. The log does not include prompts, API keys, OAuth
+tokens, or raw provider responses, but it can include model-generated action
+titles and source excerpts derived from email content.
 
 Load local env vars before starting the app:
 

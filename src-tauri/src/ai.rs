@@ -17,6 +17,7 @@ const GEMINI_MAX_ATTEMPTS: usize = 3;
 const GEMINI_RETRY_BACKOFF_MS: u64 = 750;
 const GEMINI_DEFAULT_REQUEST_DELAY_MS: u64 = 4_500;
 const GEMINI_REQUEST_DELAY_ENV: &str = "KAIROS_GEMINI_REQUEST_DELAY_MS";
+const GEMINI_DEBUG_OUTPUT_ENV: &str = "KAIROS_GEMINI_DEBUG_OUTPUT";
 const GMAIL_ANALYSIS_DEFAULT_LIMIT: u32 = 25;
 const GMAIL_ANALYSIS_MAX_LIMIT: u32 = 25;
 const MAX_PROMPT_BODY_CHARS: usize = 12_000;
@@ -112,61 +113,67 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
         let prompt = build_gemini_prompt(&email, &calendar_context);
 
         match client.analyze_email(&prompt).await {
-            Ok(output) => match actions_from_gemini_analysis(&output.analysis, &email) {
-                Ok(actions) if !actions.is_empty() => {
-                    result.emails_considered += 1;
-                    let actions_created = insert_gemini_actions_and_analysis(
-                        pool,
-                        email.id,
-                        client.model(),
-                        &output,
-                        &actions,
-                        &analyzed_at,
-                    )
-                    .await?;
-
-                    result.analyzed += 1;
-                    result.actions_created += actions_created;
+            Ok(output) => {
+                if client.debug_output_enabled() {
+                    log_gemini_debug_output(email.id, client.model(), &output);
                 }
-                Ok(_) => {
-                    result.emails_considered += 1;
-                    upsert_analysis_record(
-                        pool,
-                        AnalysisRecord {
-                            provider_email_id: email.id,
-                            status: "skipped",
-                            model: client.model(),
-                            classification: Some(output.analysis.classification.as_db_value()),
-                            confidence: output.analysis.confidence,
-                            usage: output.usage,
-                            actions_created: 0,
-                            last_error: None,
-                            analyzed_at: Some(&analyzed_at),
-                        },
-                    )
-                    .await?;
 
-                    result.skipped += 1;
-                }
-                Err(error) => {
-                    result.emails_considered += 1;
-                    record_analysis_failure(
-                        pool,
-                        AnalysisFailure {
-                            provider_email_id: email.id,
-                            model: client.model(),
-                            classification: Some(output.analysis.classification.as_db_value()),
-                            confidence: output.analysis.confidence,
-                            usage: output.usage,
-                            error: &error,
-                            analyzed_at: &analyzed_at,
-                        },
-                    )
-                    .await?;
+                match actions_from_gemini_analysis(&output.analysis, &email) {
+                    Ok(actions) if !actions.is_empty() => {
+                        result.emails_considered += 1;
+                        let actions_created = insert_gemini_actions_and_analysis(
+                            pool,
+                            email.id,
+                            client.model(),
+                            &output,
+                            &actions,
+                            &analyzed_at,
+                        )
+                        .await?;
 
-                    result.failed += 1;
+                        result.analyzed += 1;
+                        result.actions_created += actions_created;
+                    }
+                    Ok(_) => {
+                        result.emails_considered += 1;
+                        upsert_analysis_record(
+                            pool,
+                            AnalysisRecord {
+                                provider_email_id: email.id,
+                                status: "skipped",
+                                model: client.model(),
+                                classification: Some(output.analysis.classification.as_db_value()),
+                                confidence: output.analysis.confidence,
+                                usage: output.usage,
+                                actions_created: 0,
+                                last_error: None,
+                                analyzed_at: Some(&analyzed_at),
+                            },
+                        )
+                        .await?;
+
+                        result.skipped += 1;
+                    }
+                    Err(error) => {
+                        result.emails_considered += 1;
+                        record_analysis_failure(
+                            pool,
+                            AnalysisFailure {
+                                provider_email_id: email.id,
+                                model: client.model(),
+                                classification: Some(output.analysis.classification.as_db_value()),
+                                confidence: output.analysis.confidence,
+                                usage: output.usage,
+                                error: &error,
+                                analyzed_at: &analyzed_at,
+                            },
+                        )
+                        .await?;
+
+                        result.failed += 1;
+                    }
                 }
-            },
+            }
             Err(error) => {
                 if is_gemini_rate_limit_error(&error) {
                     result.stopped_reason = Some(
@@ -705,11 +712,28 @@ fn parse_gemini_generate_content_response(
     })
 }
 
+fn log_gemini_debug_output(provider_email_id: i64, model: &str, output: &GeminiAnalysisOutput) {
+    let payload = json!({
+        "providerEmailId": provider_email_id,
+        "model": model,
+        "analysis": &output.analysis,
+        "usage": output.usage,
+    });
+    let payload = serde_json::to_string_pretty(&payload)
+        .unwrap_or_else(|error| format!("failed to serialize Gemini debug output: {error}"));
+
+    eprintln!("KAIROS_GEMINI_DEBUG_OUTPUT\n{payload}");
+}
+
 trait GeminiClient {
     fn model(&self) -> &str;
 
     fn inter_request_delay(&self) -> Duration {
         Duration::ZERO
+    }
+
+    fn debug_output_enabled(&self) -> bool {
+        false
     }
 
     fn analyze_email<'a>(
@@ -742,6 +766,10 @@ impl GeminiClient for GeminiHttpClient {
 
     fn inter_request_delay(&self) -> Duration {
         self.config.request_delay
+    }
+
+    fn debug_output_enabled(&self) -> bool {
+        self.config.debug_output
     }
 
     fn analyze_email<'a>(
@@ -798,6 +826,7 @@ struct GeminiConfig {
     api_key: String,
     model: String,
     request_delay: Duration,
+    debug_output: bool,
 }
 
 impl GeminiConfig {
@@ -808,6 +837,7 @@ impl GeminiConfig {
         )?;
         config.request_delay =
             parse_gemini_request_delay(std::env::var(GEMINI_REQUEST_DELAY_ENV).ok())?;
+        config.debug_output = parse_env_bool(std::env::var(GEMINI_DEBUG_OUTPUT_ENV).ok())?;
 
         Ok(config)
     }
@@ -826,7 +856,25 @@ impl GeminiConfig {
             api_key,
             model,
             request_delay: Duration::from_millis(GEMINI_DEFAULT_REQUEST_DELAY_MS),
+            debug_output: false,
         })
+    }
+}
+
+fn parse_env_bool(value: Option<String>) -> Result<bool, String> {
+    let Some(value) = value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    match value.as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "{GEMINI_DEBUG_OUTPUT_ENV} must be one of 1, true, yes, on, 0, false, no, or off."
+        )),
     }
 }
 
@@ -892,7 +940,8 @@ struct AnalysisFailure<'a> {
     analyzed_at: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiUsage {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
@@ -1066,6 +1115,15 @@ mod tests {
         );
         assert!(parse_gemini_request_delay(Some("nope".to_string())).is_err());
         assert!(parse_gemini_request_delay(Some("60001".to_string())).is_err());
+    }
+
+    #[test]
+    fn gemini_debug_output_env_accepts_boolean_values() {
+        assert!(parse_env_bool(Some("1".to_string())).unwrap());
+        assert!(parse_env_bool(Some("true".to_string())).unwrap());
+        assert!(!parse_env_bool(Some("0".to_string())).unwrap());
+        assert!(!parse_env_bool(None).unwrap());
+        assert!(parse_env_bool(Some("maybe".to_string())).is_err());
     }
 
     #[test]
