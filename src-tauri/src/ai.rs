@@ -15,6 +15,8 @@ const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1b
 const GEMINI_HTTP_TIMEOUT_SECS: u64 = 45;
 const GEMINI_MAX_ATTEMPTS: usize = 3;
 const GEMINI_RETRY_BACKOFF_MS: u64 = 750;
+const GEMINI_DEFAULT_REQUEST_DELAY_MS: u64 = 4_500;
+const GEMINI_REQUEST_DELAY_ENV: &str = "KAIROS_GEMINI_REQUEST_DELAY_MS";
 const GMAIL_ANALYSIS_DEFAULT_LIMIT: u32 = 25;
 const GMAIL_ANALYSIS_MAX_LIMIT: u32 = 25;
 const MAX_PROMPT_BODY_CHARS: usize = 12_000;
@@ -90,20 +92,29 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
     let mut result = GmailAnalysisResult {
         account_id,
         model: client.model().to_string(),
-        emails_considered: emails.len(),
+        emails_considered: 0,
         analyzed: 0,
         skipped: 0,
         failed: 0,
         actions_created: 0,
         analyzed_at: analyzed_at.clone(),
+        stopped_reason: None,
     };
 
-    for email in emails {
+    for (index, email) in emails.into_iter().enumerate() {
+        if index > 0 {
+            let delay = client.inter_request_delay();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
         let prompt = build_gemini_prompt(&email, &calendar_context);
 
         match client.analyze_email(&prompt).await {
             Ok(output) => match actions_from_gemini_analysis(&output.analysis, &email) {
                 Ok(actions) if !actions.is_empty() => {
+                    result.emails_considered += 1;
                     let actions_created = insert_gemini_actions_and_analysis(
                         pool,
                         email.id,
@@ -118,6 +129,7 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
                     result.actions_created += actions_created;
                 }
                 Ok(_) => {
+                    result.emails_considered += 1;
                     upsert_analysis_record(
                         pool,
                         AnalysisRecord {
@@ -137,6 +149,7 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
                     result.skipped += 1;
                 }
                 Err(error) => {
+                    result.emails_considered += 1;
                     record_analysis_failure(
                         pool,
                         AnalysisFailure {
@@ -155,6 +168,15 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
                 }
             },
             Err(error) => {
+                if is_gemini_rate_limit_error(&error) {
+                    result.stopped_reason = Some(
+                        "Gemini rate limit reached; remaining Gmail messages were left queued for retry."
+                            .to_string(),
+                    );
+                    break;
+                }
+
+                result.emails_considered += 1;
                 record_analysis_failure(
                     pool,
                     AnalysisFailure {
@@ -648,6 +670,10 @@ fn should_retry_gemini_status(status: StatusCode) -> bool {
     )
 }
 
+fn is_gemini_rate_limit_error(error: &str) -> bool {
+    error.contains("HTTP status 429") || error.contains("Too Many Requests")
+}
+
 fn gemini_retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(GEMINI_RETRY_BACKOFF_MS * attempt as u64)
 }
@@ -682,6 +708,10 @@ fn parse_gemini_generate_content_response(
 trait GeminiClient {
     fn model(&self) -> &str;
 
+    fn inter_request_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn analyze_email<'a>(
         &'a self,
         prompt: &'a str,
@@ -708,6 +738,10 @@ impl GeminiHttpClient {
 impl GeminiClient for GeminiHttpClient {
     fn model(&self) -> &str {
         &self.config.model
+    }
+
+    fn inter_request_delay(&self) -> Duration {
+        self.config.request_delay
     }
 
     fn analyze_email<'a>(
@@ -763,14 +797,19 @@ impl GeminiClient for GeminiHttpClient {
 struct GeminiConfig {
     api_key: String,
     model: String,
+    request_delay: Duration,
 }
 
 impl GeminiConfig {
     fn from_env() -> Result<Self, String> {
-        Self::from_values(
+        let mut config = Self::from_values(
             std::env::var(GEMINI_API_KEY_ENV).ok(),
             std::env::var(GEMINI_MODEL_ENV).ok(),
-        )
+        )?;
+        config.request_delay =
+            parse_gemini_request_delay(std::env::var(GEMINI_REQUEST_DELAY_ENV).ok())?;
+
+        Ok(config)
     }
 
     fn from_values(api_key: Option<String>, model: Option<String>) -> Result<Self, String> {
@@ -783,8 +822,30 @@ impl GeminiConfig {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
 
-        Ok(Self { api_key, model })
+        Ok(Self {
+            api_key,
+            model,
+            request_delay: Duration::from_millis(GEMINI_DEFAULT_REQUEST_DELAY_MS),
+        })
     }
+}
+
+fn parse_gemini_request_delay(value: Option<String>) -> Result<Duration, String> {
+    let Some(value) = value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Duration::from_millis(GEMINI_DEFAULT_REQUEST_DELAY_MS));
+    };
+    let milliseconds = value
+        .parse::<u64>()
+        .map_err(|_| format!("{GEMINI_REQUEST_DELAY_ENV} must be a non-negative integer."))?;
+
+    if milliseconds > 60_000 {
+        return Err(format!("{GEMINI_REQUEST_DELAY_ENV} must be 60000 or less."));
+    }
+
+    Ok(Duration::from_millis(milliseconds))
 }
 
 #[derive(Debug, FromRow)]
@@ -991,6 +1052,20 @@ mod tests {
         let config = GeminiConfig::from_values(Some("test-key".to_string()), None).unwrap();
 
         assert_eq!(DEFAULT_GEMINI_MODEL, config.model);
+        assert_eq!(
+            Duration::from_millis(GEMINI_DEFAULT_REQUEST_DELAY_MS),
+            config.request_delay
+        );
+    }
+
+    #[test]
+    fn gemini_request_delay_env_is_bounded() {
+        assert_eq!(
+            Duration::from_millis(1250),
+            parse_gemini_request_delay(Some("1250".to_string())).unwrap()
+        );
+        assert!(parse_gemini_request_delay(Some("nope".to_string())).is_err());
+        assert!(parse_gemini_request_delay(Some("60001".to_string())).is_err());
     }
 
     #[test]
@@ -1257,6 +1332,37 @@ mod tests {
         assert_eq!("failed", analysis.0);
         assert_eq!("model unavailable", analysis.1);
         assert_eq!(0, action_count.0);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_stops_batch_without_marking_email_failed() {
+        let pool = test_pool().await;
+        let account_id = insert_test_account(&pool).await;
+        let first_email_id = insert_provider_email(&pool, account_id, "First queued").await;
+        let second_email_id = insert_provider_email(&pool, account_id, "Second queued").await;
+        let client = FakeGeminiClient::new(vec![Err(
+            "Gemini request failed: HTTP status 429 Too Many Requests".to_string(),
+        )]);
+
+        let result = analyze_gmail_account_with_client(&pool, account_id, None, &client)
+            .await
+            .unwrap();
+        let analysis_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM provider_email_analysis
+             WHERE provider_email_id IN (?1, ?2)",
+        )
+        .bind(first_email_id)
+        .bind(second_email_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(0, result.emails_considered);
+        assert_eq!(0, result.failed);
+        assert!(result.stopped_reason.unwrap().contains("rate limit"));
+        assert_eq!(1, client.prompt_count());
+        assert_eq!(0, analysis_count.0);
     }
 
     #[tokio::test]

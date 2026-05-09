@@ -162,6 +162,7 @@
     failed: number;
     actionsCreated: number;
     analyzedAt: string;
+    stoppedReason: string | null;
   };
 
   type CalendarTarget = {
@@ -404,7 +405,7 @@
       });
 
       await refresh();
-      notice = `Analyzed ${result.emailsConsidered} Gmail messages with ${result.model}: ${result.actionsCreated} actions created, ${result.skipped} skipped, ${result.failed} failed.`;
+      notice = `Analyzed ${result.emailsConsidered} Gmail messages with ${result.model}: ${result.actionsCreated} actions created, ${result.skipped} skipped, ${result.failed} failed.${result.stoppedReason ? ` ${result.stoppedReason}` : ""}`;
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {

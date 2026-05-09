@@ -263,6 +263,7 @@ pub struct GmailAnalysisResult {
     pub failed: usize,
     pub actions_created: usize,
     pub analyzed_at: String,
+    pub stopped_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
