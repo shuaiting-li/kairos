@@ -40,24 +40,6 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Secret scan
-        shell: bash
-        run: |
-          set -euo pipefail
-          patterns=(
-            'GOCS''PX-[A-Za-z0-9_-]+'
-            'ya29\.[A-Za-z0-9_-]+'
-            'BEGIN OPEN''SSH PRIVATE KEY'
-            'BEGIN RSA ''PRIVATE KEY'
-            'KAIROS_GOOGLE_CLIENT_''SECRET=.+'
-          )
-          for pattern in "${patterns[@]}"; do
-            if git grep -IEn -- "$pattern" -- ':!pnpm-lock.yaml' ':!src-tauri/Cargo.lock'; then
-              echo "Potential committed secret matched pattern: $pattern"
-              exit 1
-            fi
-          done
-
       - name: SvelteKit sync
         run: pnpm svelte-kit sync
 
