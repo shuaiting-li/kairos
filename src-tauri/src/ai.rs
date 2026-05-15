@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{FromRow, SqlitePool};
 
-use crate::models::{GeneratedAction, GmailAnalysisResult, GmailAnalysisStatusSummary};
+use crate::models::{
+    GeneratedAction, GmailAnalysisActionSummary, GmailAnalysisProgressEvent,
+    GmailAnalysisProgressStatus, GmailAnalysisResult, GmailAnalysisRunningTotals,
+    GmailAnalysisStatusSummary,
+};
 
 const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const GEMINI_MODEL_ENV: &str = "KAIROS_GEMINI_MODEL";
@@ -25,15 +29,23 @@ const MAX_SOURCE_EXCERPT_CHARS: usize = 220;
 
 pub fn init() {}
 
-pub async fn analyze_gmail_account(
+pub async fn analyze_gmail_account_with_progress<F>(
     pool: &SqlitePool,
     account_id: i64,
     limit: Option<u32>,
-) -> Result<GmailAnalysisResult, String> {
+    run_id: Option<String>,
+    progress: F,
+) -> Result<GmailAnalysisResult, String>
+where
+    F: Fn(GmailAnalysisProgressEvent) -> Result<(), String> + Send + Sync,
+{
     let config = GeminiConfig::from_env()?;
     let client = GeminiHttpClient::new(config)?;
 
-    analyze_gmail_account_with_client(pool, account_id, limit, &client).await
+    analyze_gmail_account_with_client_and_progress(
+        pool, account_id, limit, run_id, &client, progress,
+    )
+    .await
 }
 
 pub async fn gmail_analysis_statuses(
@@ -77,12 +89,36 @@ pub async fn gmail_analysis_statuses(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
     pool: &SqlitePool,
     account_id: i64,
     limit: Option<u32>,
     client: &C,
 ) -> Result<GmailAnalysisResult, String> {
+    analyze_gmail_account_with_client_and_progress(
+        pool,
+        account_id,
+        limit,
+        None,
+        client,
+        |_| Ok(()),
+    )
+    .await
+}
+
+async fn analyze_gmail_account_with_client_and_progress<C, F>(
+    pool: &SqlitePool,
+    account_id: i64,
+    limit: Option<u32>,
+    run_id: Option<String>,
+    client: &C,
+    progress: F,
+) -> Result<GmailAnalysisResult, String>
+where
+    C: GeminiClient + Sync,
+    F: Fn(GmailAnalysisProgressEvent) -> Result<(), String> + Send + Sync,
+{
     let limit = normalized_analysis_limit(limit)?;
 
     ensure_google_account(pool, account_id).await?;
@@ -90,6 +126,10 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
     let emails = unprocessed_gmail_rows(pool, account_id, limit).await?;
     let calendar_context = calendar_context_for_account(pool, account_id).await?;
     let analyzed_at = now_rfc3339();
+    let run_id = run_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("gmail-analysis-{account_id}-{analyzed_at}"));
     let mut result = GmailAnalysisResult {
         account_id,
         model: client.model().to_string(),
@@ -113,73 +153,151 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
         let prompt = build_gemini_prompt(&email, &calendar_context);
 
         match client.analyze_email(&prompt).await {
-            Ok(output) => {
-                if client.debug_output_enabled() {
-                    log_gemini_debug_output(email.id, client.model(), &output);
-                }
-
-                match actions_from_gemini_analysis(&output.analysis, &email) {
-                    Ok(actions) if !actions.is_empty() => {
-                        result.emails_considered += 1;
-                        let actions_created = insert_gemini_actions_and_analysis(
-                            pool,
+            Ok(output) => match canonicalize_gemini_analysis(&output, &email) {
+                Ok(canonical) if canonical.status == CanonicalAnalysisStatus::Analyzed => {
+                    if client.debug_output_enabled() {
+                        log_gemini_debug_output(
                             email.id,
                             client.model(),
                             &output,
-                            &actions,
-                            &analyzed_at,
-                        )
-                        .await?;
-
-                        result.analyzed += 1;
-                        result.actions_created += actions_created;
+                            Some(&canonical),
+                            None,
+                        );
                     }
-                    Ok(_) => {
-                        result.emails_considered += 1;
-                        upsert_analysis_record(
-                            pool,
-                            AnalysisRecord {
-                                provider_email_id: email.id,
-                                status: "skipped",
-                                model: client.model(),
-                                classification: Some(output.analysis.classification.as_db_value()),
-                                confidence: output.analysis.confidence,
-                                usage: output.usage,
-                                actions_created: 0,
-                                last_error: None,
-                                analyzed_at: Some(&analyzed_at),
-                            },
-                        )
-                        .await?;
 
-                        result.skipped += 1;
-                    }
-                    Err(error) => {
-                        result.emails_considered += 1;
-                        record_analysis_failure(
-                            pool,
-                            AnalysisFailure {
-                                provider_email_id: email.id,
-                                model: client.model(),
-                                classification: Some(output.analysis.classification.as_db_value()),
-                                confidence: output.analysis.confidence,
-                                usage: output.usage,
-                                error: &error,
-                                analyzed_at: &analyzed_at,
-                            },
-                        )
-                        .await?;
+                    result.emails_considered += 1;
+                    let actions_created = insert_canonical_actions_and_analysis(
+                        pool,
+                        email.id,
+                        client.model(),
+                        &canonical,
+                        &analyzed_at,
+                    )
+                    .await?;
 
-                        result.failed += 1;
-                    }
+                    result.analyzed += 1;
+                    result.actions_created += actions_created;
+                    progress(progress_event(
+                        &run_id,
+                        account_id,
+                        ProgressEventDetails {
+                            email: Some(&email),
+                            status: GmailAnalysisProgressStatus::Analyzed,
+                            canonical: Some(&canonical),
+                            actions_created,
+                            error: None,
+                        },
+                        &result,
+                    ))?;
                 }
-            }
+                Ok(canonical) => {
+                    if client.debug_output_enabled() {
+                        log_gemini_debug_output(
+                            email.id,
+                            client.model(),
+                            &output,
+                            Some(&canonical),
+                            None,
+                        );
+                    }
+
+                    result.emails_considered += 1;
+                    let validation_notes = validation_notes_json(&canonical.validation_notes);
+                    upsert_analysis_record(
+                        pool,
+                        AnalysisRecord {
+                            provider_email_id: email.id,
+                            status: "skipped",
+                            model: client.model(),
+                            decision: Some(canonical.decision.as_db_value()),
+                            classification: Some(canonical.category.as_db_value()),
+                            reason: Some(&canonical.reason),
+                            confidence: canonical.confidence,
+                            usage: output.usage,
+                            actions_created: 0,
+                            validation_notes: validation_notes.as_deref(),
+                            last_error: None,
+                            analyzed_at: Some(&analyzed_at),
+                        },
+                    )
+                    .await?;
+
+                    result.skipped += 1;
+                    progress(progress_event(
+                        &run_id,
+                        account_id,
+                        ProgressEventDetails {
+                            email: Some(&email),
+                            status: GmailAnalysisProgressStatus::Skipped,
+                            canonical: Some(&canonical),
+                            actions_created: 0,
+                            error: None,
+                        },
+                        &result,
+                    ))?;
+                }
+                Err(error) => {
+                    if client.debug_output_enabled() {
+                        log_gemini_debug_output(
+                            email.id,
+                            client.model(),
+                            &output,
+                            None,
+                            Some(&error),
+                        );
+                    }
+
+                    result.emails_considered += 1;
+                    record_analysis_failure(
+                        pool,
+                        AnalysisFailure {
+                            provider_email_id: email.id,
+                            model: client.model(),
+                            decision: Some(output.analysis.decision.as_db_value()),
+                            classification: Some(output.analysis.category.as_db_value()),
+                            reason: Some(&output.analysis.reason),
+                            confidence: output.analysis.confidence,
+                            usage: output.usage,
+                            validation_notes: None,
+                            error: &error,
+                            analyzed_at: &analyzed_at,
+                        },
+                    )
+                    .await?;
+
+                    result.failed += 1;
+                    progress(progress_event(
+                        &run_id,
+                        account_id,
+                        ProgressEventDetails {
+                            email: Some(&email),
+                            status: GmailAnalysisProgressStatus::Failed,
+                            canonical: None,
+                            actions_created: 0,
+                            error: Some(&error),
+                        },
+                        &result,
+                    ))?;
+                }
+            },
             Err(error) => {
                 if is_gemini_rate_limit_error(&error) {
                     result.stopped_reason = Some(
                         "Gemini rate limit reached; remaining Gmail messages were left queued for retry."
                             .to_string(),
                     );
+                    progress(progress_event(
+                        &run_id,
+                        account_id,
+                        ProgressEventDetails {
+                            email: None,
+                            status: GmailAnalysisProgressStatus::Stopped,
+                            canonical: None,
+                            actions_created: 0,
+                            error: result.stopped_reason.as_deref(),
+                        },
+                        &result,
+                    ))?;
                     break;
                 }
 
@@ -189,9 +307,12 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
                     AnalysisFailure {
                         provider_email_id: email.id,
                         model: client.model(),
+                        decision: None,
                         classification: None,
+                        reason: None,
                         confidence: None,
                         usage: GeminiUsage::default(),
+                        validation_notes: None,
                         error: &error,
                         analyzed_at: &analyzed_at,
                     },
@@ -199,8 +320,35 @@ async fn analyze_gmail_account_with_client<C: GeminiClient + Sync>(
                 .await?;
 
                 result.failed += 1;
+                progress(progress_event(
+                    &run_id,
+                    account_id,
+                    ProgressEventDetails {
+                        email: Some(&email),
+                        status: GmailAnalysisProgressStatus::Failed,
+                        canonical: None,
+                        actions_created: 0,
+                        error: Some(&error),
+                    },
+                    &result,
+                ))?;
             }
         }
+    }
+
+    if result.stopped_reason.is_none() {
+        progress(progress_event(
+            &run_id,
+            account_id,
+            ProgressEventDetails {
+                email: None,
+                status: GmailAnalysisProgressStatus::Completed,
+                canonical: None,
+                actions_created: 0,
+                error: None,
+            },
+            &result,
+        ))?;
     }
 
     Ok(result)
@@ -300,15 +448,23 @@ fn build_gemini_prompt(
 ) -> String {
     let now = Local::now();
     let mut prompt = format!(
-        "You are Kairos, a scheduling assistant. Analyze one Gmail message and return only JSON matching the schema.\n\
+        "You are Kairos, a strict scheduling triage and extraction engine. Analyze exactly one Gmail message and return only JSON matching the schema.\n\
          Current local datetime: {}\n\
          Local timezone offset: {}\n\
-         Rules:\n\
-         - Create actions only for concrete scheduling intent, meetings, appointments, tasks, or deadlines.\n\
-         - Do not create actions for newsletters, receipts, alerts, marketing, or FYI messages.\n\
-         - Use RFC3339 datetimes with timezone offsets for all dates.\n\
-         - For events, include startAt and endAt.\n\
-         - For tasks, include deadlineAt.\n\n\
+         Email received_at: {}\n\n\
+         Expected behavior:\n\
+         - Kairos is scheduling-focused. Extract only scheduling-relevant events or tasks with explicit deadlines.\n\
+         - Do not invent dates, deadlines, times, attendees, locations, durations, or task urgency.\n\
+         - Use email received_at only to resolve explicit relative dates such as \"tomorrow\", \"next Thursday\", or \"by Friday\".\n\
+         - If a task has no explicit date/time or deadline, skip it as category no_deadline_task.\n\
+         - Skip receipts, newsletters, account/security notices, verification codes, promos, FYI notifications, and operational \"action required\" emails without an explicit due date/time.\n\
+         - Treat local calendar context only as existing schedule context for conflict awareness; never create actions from calendar context itself.\n\
+         - Return decision create_actions only when at least one valid event or dated task is directly supported by the email.\n\
+         - Return decision skip for everything else, with a short reason explaining the decision.\n\
+         - Categories are: event, dated_task, no_deadline_task, scheduling_discussion, newsletter, receipt, security_alert, account_notification, marketing, noise, non_scheduling.\n\
+         - Events require title, summary, startAt, endAt, optional location, and sourceExcerpt. startAt/endAt must be RFC3339 with timezone offsets.\n\
+         - Tasks require title, summary, deadlineAt, and sourceExcerpt. deadlineAt must be RFC3339 with timezone offset.\n\
+         - Do not set a task deadline to email received_at unless the email explicitly names that exact deadline.\n\n\
          Gmail message:\n\
          From: {}\n\
          To: {}\n\
@@ -320,6 +476,7 @@ fn build_gemini_prompt(
          Local calendar context:\n",
         now.to_rfc3339(),
         now.offset(),
+        email.received_at,
         email.sender,
         email.recipient_to,
         email.recipient_cc,
@@ -352,42 +509,115 @@ fn build_gemini_prompt(
     prompt
 }
 
-fn actions_from_gemini_analysis(
-    analysis: &GeminiEmailAnalysis,
+fn canonicalize_gemini_analysis(
+    output: &GeminiAnalysisOutput,
     email: &ProviderEmailForAnalysis,
-) -> Result<Vec<GeneratedAction>, String> {
-    if analysis.classification.is_skip() || analysis.actions.is_empty() {
-        return Ok(Vec::new());
+) -> Result<CanonicalAnalysis, String> {
+    let analysis = &output.analysis;
+    let reason = normalize_text(Some(&analysis.reason))
+        .unwrap_or_else(|| "Gemini returned no explanation.".to_string());
+
+    if analysis.decision == GeminiDecision::Skip || analysis.category.is_always_skip() {
+        return Ok(CanonicalAnalysis {
+            status: CanonicalAnalysisStatus::Skipped,
+            decision: GeminiDecision::Skip,
+            category: analysis.category,
+            reason,
+            confidence: analysis.confidence,
+            actions: Vec::new(),
+            validation_notes: Vec::new(),
+            usage: output.usage,
+        });
     }
 
-    analysis
-        .actions
-        .iter()
-        .map(|action| validate_gemini_action(action, email))
-        .collect()
+    let mut actions = Vec::new();
+    let mut validation_notes = Vec::new();
+
+    for action in &analysis.actions {
+        match validate_canonical_action(action, email) {
+            CanonicalActionValidation::Valid(action) => actions.push(action),
+            CanonicalActionValidation::Dropped(note) => validation_notes.push(note),
+            CanonicalActionValidation::Invalid(error) => return Err(error),
+        }
+    }
+
+    if actions.is_empty() {
+        let mut skip_reason = reason;
+        if !validation_notes.is_empty() {
+            skip_reason = format!("{skip_reason} {}", validation_notes.join(" "));
+        } else if analysis.actions.is_empty() {
+            validation_notes
+                .push("Gemini chose create_actions but returned no actions.".to_string());
+        }
+
+        return Ok(CanonicalAnalysis {
+            status: CanonicalAnalysisStatus::Skipped,
+            decision: GeminiDecision::Skip,
+            category: if analysis.category == GeminiCategory::DatedTask {
+                GeminiCategory::NoDeadlineTask
+            } else {
+                analysis.category
+            },
+            reason: skip_reason,
+            confidence: analysis.confidence,
+            actions,
+            validation_notes,
+            usage: output.usage,
+        });
+    }
+
+    Ok(CanonicalAnalysis {
+        status: CanonicalAnalysisStatus::Analyzed,
+        decision: GeminiDecision::CreateActions,
+        category: analysis.category,
+        reason,
+        confidence: analysis.confidence,
+        actions,
+        validation_notes,
+        usage: output.usage,
+    })
 }
 
-fn validate_gemini_action(
+fn validate_canonical_action(
     action: &GeminiSuggestedAction,
     email: &ProviderEmailForAnalysis,
-) -> Result<GeneratedAction, String> {
-    let title = normalize_text(action.title.as_deref())
-        .ok_or_else(|| "Gemini action title was empty.".to_string())?;
-    let summary = normalize_text(action.summary.as_deref())
-        .unwrap_or_else(|| "Detected from synced Gmail by Gemini.".to_string());
+) -> CanonicalActionValidation {
+    let Some(title) = normalize_text(action.title.as_deref()) else {
+        return CanonicalActionValidation::Invalid("Gemini action title was empty.".to_string());
+    };
+    let Some(summary) = normalize_text(action.summary.as_deref()) else {
+        return CanonicalActionValidation::Invalid("Gemini action summary was empty.".to_string());
+    };
     let source_excerpt = normalize_text(action.source_excerpt.as_deref())
         .unwrap_or_else(|| excerpt_from_email(email));
 
     match action.kind {
         GeminiActionKind::Event => {
-            let start_at = required_rfc3339(action.start_at.as_deref(), "event startAt")?;
-            let end_at = required_rfc3339(action.end_at.as_deref(), "event endAt")?;
+            let start_at = match required_rfc3339(action.start_at.as_deref(), "event startAt") {
+                Ok(value) => value,
+                Err(error) => return CanonicalActionValidation::Invalid(error),
+            };
+            let end_at = match required_rfc3339(action.end_at.as_deref(), "event endAt") {
+                Ok(value) => value,
+                Err(error) => return CanonicalActionValidation::Invalid(error),
+            };
 
-            if parse_rfc3339(&start_at)? >= parse_rfc3339(&end_at)? {
-                return Err("Gemini event endAt must be after startAt.".to_string());
+            let start = match parse_rfc3339(&start_at) {
+                Ok(value) => value,
+                Err(error) => return CanonicalActionValidation::Invalid(error),
+            };
+            let end = match parse_rfc3339(&end_at) {
+                Ok(value) => value,
+                Err(error) => return CanonicalActionValidation::Invalid(error),
+            };
+
+            if start >= end {
+                return CanonicalActionValidation::Invalid(
+                    "Gemini event endAt must be after startAt.".to_string(),
+                );
             }
 
-            Ok(GeneratedAction {
+            CanonicalActionValidation::Valid(GeneratedAction {
                 kind: "event".to_string(),
                 title,
                 summary,
@@ -399,9 +629,22 @@ fn validate_gemini_action(
             })
         }
         GeminiActionKind::Task => {
-            let deadline_at = required_rfc3339(action.deadline_at.as_deref(), "task deadlineAt")?;
+            let Some(deadline_at) = normalize_text(action.deadline_at.as_deref()) else {
+                return CanonicalActionValidation::Dropped(
+                    "Dropped task without an explicit or resolved deadline.".to_string(),
+                );
+            };
+            if let Err(error) = parse_rfc3339(&deadline_at) {
+                return CanonicalActionValidation::Invalid(error);
+            }
+            if deadline_matches_email_received_at(&deadline_at, &email.received_at) {
+                return CanonicalActionValidation::Dropped(
+                    "Dropped task deadline equal to email received_at; treated as fabricated."
+                        .to_string(),
+                );
+            }
 
-            Ok(GeneratedAction {
+            CanonicalActionValidation::Valid(GeneratedAction {
                 kind: "task".to_string(),
                 title,
                 summary,
@@ -415,17 +658,16 @@ fn validate_gemini_action(
     }
 }
 
-async fn insert_gemini_actions_and_analysis(
+async fn insert_canonical_actions_and_analysis(
     pool: &SqlitePool,
     provider_email_id: i64,
     model: &str,
-    output: &GeminiAnalysisOutput,
-    actions: &[GeneratedAction],
+    canonical: &CanonicalAnalysis,
     analyzed_at: &str,
 ) -> Result<usize, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
 
-    for action in actions {
+    for action in &canonical.actions {
         sqlx::query(
             "INSERT INTO pending_actions (
                 provider_email_id, kind, title, summary, start_at, end_at,
@@ -447,16 +689,20 @@ async fn insert_gemini_actions_and_analysis(
         .map_err(|error| error.to_string())?;
     }
 
+    let validation_notes = validation_notes_json(&canonical.validation_notes);
     upsert_analysis_record_in_transaction(
         &mut tx,
         AnalysisRecord {
             provider_email_id,
             status: "analyzed",
             model,
-            classification: Some(output.analysis.classification.as_db_value()),
-            confidence: output.analysis.confidence,
-            usage: output.usage,
-            actions_created: actions.len(),
+            decision: Some(canonical.decision.as_db_value()),
+            classification: Some(canonical.category.as_db_value()),
+            reason: Some(&canonical.reason),
+            confidence: canonical.confidence,
+            usage: canonical.usage,
+            actions_created: canonical.actions.len(),
+            validation_notes: validation_notes.as_deref(),
             last_error: None,
             analyzed_at: Some(analyzed_at),
         },
@@ -465,7 +711,7 @@ async fn insert_gemini_actions_and_analysis(
 
     tx.commit().await.map_err(|error| error.to_string())?;
 
-    Ok(actions.len())
+    Ok(canonical.actions.len())
 }
 
 async fn record_analysis_failure(
@@ -480,10 +726,13 @@ async fn record_analysis_failure(
             provider_email_id: failure.provider_email_id,
             status: "failed",
             model: failure.model,
+            decision: failure.decision,
             classification: failure.classification,
+            reason: failure.reason,
             confidence: failure.confidence,
             usage: failure.usage,
             actions_created: 0,
+            validation_notes: failure.validation_notes,
             last_error: Some(&last_error),
             analyzed_at: Some(failure.analyzed_at),
         },
@@ -499,12 +748,15 @@ async fn upsert_analysis_record(
         .bind(record.provider_email_id)
         .bind(record.status)
         .bind(record.model)
+        .bind(record.decision)
         .bind(record.classification)
+        .bind(record.reason)
         .bind(record.confidence)
         .bind(record.usage.input_tokens)
         .bind(record.usage.output_tokens)
         .bind(record.usage.total_tokens)
         .bind(i64::try_from(record.actions_created).map_err(|error| error.to_string())?)
+        .bind(record.validation_notes)
         .bind(record.last_error)
         .bind(record.analyzed_at)
         .execute(pool)
@@ -521,12 +773,15 @@ async fn upsert_analysis_record_in_transaction(
         .bind(record.provider_email_id)
         .bind(record.status)
         .bind(record.model)
+        .bind(record.decision)
         .bind(record.classification)
+        .bind(record.reason)
         .bind(record.confidence)
         .bind(record.usage.input_tokens)
         .bind(record.usage.output_tokens)
         .bind(record.usage.total_tokens)
         .bind(i64::try_from(record.actions_created).map_err(|error| error.to_string())?)
+        .bind(record.validation_notes)
         .bind(record.last_error)
         .bind(record.analyzed_at)
         .execute(&mut **tx)
@@ -536,21 +791,24 @@ async fn upsert_analysis_record_in_transaction(
 }
 
 const ANALYSIS_UPSERT_SQL: &str = "INSERT INTO provider_email_analysis (
-        provider_email_id, status, model, classification, confidence,
-        input_tokens, output_tokens, total_tokens, actions_created,
-        last_error, analyzed_at
+        provider_email_id, status, model, decision, classification, reason,
+        confidence, input_tokens, output_tokens, total_tokens, actions_created,
+        validation_notes, last_error, analyzed_at
     )
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
     ON CONFLICT(provider_email_id)
     DO UPDATE SET
         status = excluded.status,
         model = excluded.model,
+        decision = excluded.decision,
         classification = excluded.classification,
+        reason = excluded.reason,
         confidence = excluded.confidence,
         input_tokens = excluded.input_tokens,
         output_tokens = excluded.output_tokens,
         total_tokens = excluded.total_tokens,
         actions_created = excluded.actions_created,
+        validation_notes = excluded.validation_notes,
         last_error = excluded.last_error,
         updated_at = datetime('now'),
         analyzed_at = excluded.analyzed_at";
@@ -568,6 +826,80 @@ fn parse_rfc3339(value: &str) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(value)
         .map(|datetime| datetime.with_timezone(&Utc))
         .map_err(|error| format!("Gemini returned invalid RFC3339 datetime: {error}"))
+}
+
+fn deadline_matches_email_received_at(deadline_at: &str, received_at: &str) -> bool {
+    match (parse_rfc3339(deadline_at), parse_rfc3339(received_at)) {
+        (Ok(deadline), Ok(received)) => deadline == received,
+        _ => false,
+    }
+}
+
+fn validation_notes_json(notes: &[String]) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+
+    serde_json::to_string(notes).ok()
+}
+
+struct ProgressEventDetails<'a> {
+    email: Option<&'a ProviderEmailForAnalysis>,
+    status: GmailAnalysisProgressStatus,
+    canonical: Option<&'a CanonicalAnalysis>,
+    actions_created: usize,
+    error: Option<&'a str>,
+}
+
+fn progress_event(
+    run_id: &str,
+    account_id: i64,
+    details: ProgressEventDetails<'_>,
+    result: &GmailAnalysisResult,
+) -> GmailAnalysisProgressEvent {
+    GmailAnalysisProgressEvent {
+        run_id: run_id.to_string(),
+        account_id,
+        provider_email_id: details.email.map(|email| email.id),
+        sender: details.email.map(|email| email.sender.clone()),
+        subject: details.email.map(|email| email.subject.clone()),
+        received_at: details.email.map(|email| email.received_at.clone()),
+        status: details.status,
+        decision: details
+            .canonical
+            .map(|canonical| canonical.decision.as_db_value().to_string()),
+        category: details
+            .canonical
+            .map(|canonical| canonical.category.as_db_value().to_string()),
+        reason: details.canonical.map(|canonical| canonical.reason.clone()),
+        confidence: details.canonical.and_then(|canonical| canonical.confidence),
+        action_summaries: details
+            .canonical
+            .map(|canonical| {
+                canonical
+                    .actions
+                    .iter()
+                    .map(|action| GmailAnalysisActionSummary {
+                        kind: action.kind.clone(),
+                        title: action.title.clone(),
+                        start_at: action.start_at.clone(),
+                        end_at: action.end_at.clone(),
+                        deadline_at: action.deadline_at.clone(),
+                        location: action.location.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        actions_created: details.actions_created,
+        error: details.error.map(ToString::to_string),
+        totals: GmailAnalysisRunningTotals {
+            emails_considered: result.emails_considered,
+            analyzed: result.analyzed,
+            skipped: result.skipped,
+            failed: result.failed,
+            actions_created: result.actions_created,
+        },
+    }
 }
 
 fn excerpt_from_email(email: &ProviderEmailForAnalysis) -> String {
@@ -602,12 +934,31 @@ fn gemini_response_schema() -> serde_json::Value {
     json!({
         "type": "OBJECT",
         "properties": {
-            "classification": {
+            "decision": {
                 "type": "STRING",
-                "enum": ["event", "task", "mixed", "non_scheduling", "newsletter", "noise"]
+                "enum": ["create_actions", "skip"]
+            },
+            "category": {
+                "type": "STRING",
+                "enum": [
+                    "event",
+                    "dated_task",
+                    "no_deadline_task",
+                    "scheduling_discussion",
+                    "newsletter",
+                    "receipt",
+                    "security_alert",
+                    "account_notification",
+                    "marketing",
+                    "noise",
+                    "non_scheduling"
+                ]
             },
             "confidence": {
                 "type": "NUMBER"
+            },
+            "reason": {
+                "type": "STRING"
             },
             "actions": {
                 "type": "ARRAY",
@@ -644,7 +995,7 @@ fn gemini_response_schema() -> serde_json::Value {
                 }
             }
         },
-        "required": ["classification", "confidence", "actions"]
+        "required": ["decision", "category", "confidence", "reason", "actions"]
     })
 }
 
@@ -712,11 +1063,29 @@ fn parse_gemini_generate_content_response(
     })
 }
 
-fn log_gemini_debug_output(provider_email_id: i64, model: &str, output: &GeminiAnalysisOutput) {
+fn log_gemini_debug_output(
+    provider_email_id: i64,
+    model: &str,
+    output: &GeminiAnalysisOutput,
+    canonical: Option<&CanonicalAnalysis>,
+    validation_error: Option<&str>,
+) {
     let payload = json!({
         "providerEmailId": provider_email_id,
         "model": model,
         "analysis": &output.analysis,
+        "canonical": canonical.map(|canonical| json!({
+            "status": match canonical.status {
+                CanonicalAnalysisStatus::Analyzed => "analyzed",
+                CanonicalAnalysisStatus::Skipped => "skipped",
+            },
+            "decision": canonical.decision.as_db_value(),
+            "category": canonical.category.as_db_value(),
+            "reason": &canonical.reason,
+            "actionsCreated": canonical.actions.len(),
+            "validationNotes": &canonical.validation_notes,
+        })),
+        "validationError": validation_error,
         "usage": output.usage,
     });
     let payload = serde_json::to_string_pretty(&payload)
@@ -922,10 +1291,13 @@ struct AnalysisRecord<'a> {
     provider_email_id: i64,
     status: &'a str,
     model: &'a str,
+    decision: Option<&'a str>,
     classification: Option<&'a str>,
+    reason: Option<&'a str>,
     confidence: Option<f64>,
     usage: GeminiUsage,
     actions_created: usize,
+    validation_notes: Option<&'a str>,
     last_error: Option<&'a str>,
     analyzed_at: Option<&'a str>,
 }
@@ -933,11 +1305,38 @@ struct AnalysisRecord<'a> {
 struct AnalysisFailure<'a> {
     provider_email_id: i64,
     model: &'a str,
+    decision: Option<&'a str>,
     classification: Option<&'a str>,
+    reason: Option<&'a str>,
     confidence: Option<f64>,
     usage: GeminiUsage,
+    validation_notes: Option<&'a str>,
     error: &'a str,
     analyzed_at: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalAnalysisStatus {
+    Analyzed,
+    Skipped,
+}
+
+#[derive(Debug, Clone)]
+struct CanonicalAnalysis {
+    status: CanonicalAnalysisStatus,
+    decision: GeminiDecision,
+    category: GeminiCategory,
+    reason: String,
+    confidence: Option<f64>,
+    actions: Vec<GeneratedAction>,
+    validation_notes: Vec<String>,
+    usage: GeminiUsage,
+}
+
+enum CanonicalActionValidation {
+    Valid(GeneratedAction),
+    Dropped(String),
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -957,37 +1356,76 @@ struct GeminiAnalysisOutput {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiEmailAnalysis {
-    classification: GeminiClassification,
+    decision: GeminiDecision,
+    category: GeminiCategory,
     confidence: Option<f64>,
+    reason: String,
     #[serde(default)]
     actions: Vec<GeminiSuggestedAction>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum GeminiClassification {
-    Event,
-    Task,
-    Mixed,
-    NonScheduling,
-    Newsletter,
-    Noise,
+enum GeminiDecision {
+    CreateActions,
+    Skip,
 }
 
-impl GeminiClassification {
+impl GeminiDecision {
+    fn as_db_value(self) -> &'static str {
+        match self {
+            Self::CreateActions => "create_actions",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum GeminiCategory {
+    Event,
+    DatedTask,
+    NoDeadlineTask,
+    SchedulingDiscussion,
+    Newsletter,
+    Receipt,
+    SecurityAlert,
+    AccountNotification,
+    Marketing,
+    Noise,
+    NonScheduling,
+}
+
+impl GeminiCategory {
     fn as_db_value(self) -> &'static str {
         match self {
             Self::Event => "event",
-            Self::Task => "task",
-            Self::Mixed => "mixed",
-            Self::NonScheduling => "non_scheduling",
+            Self::DatedTask => "dated_task",
+            Self::NoDeadlineTask => "no_deadline_task",
+            Self::SchedulingDiscussion => "scheduling_discussion",
             Self::Newsletter => "newsletter",
+            Self::Receipt => "receipt",
+            Self::SecurityAlert => "security_alert",
+            Self::AccountNotification => "account_notification",
+            Self::Marketing => "marketing",
             Self::Noise => "noise",
+            Self::NonScheduling => "non_scheduling",
         }
     }
 
-    fn is_skip(self) -> bool {
-        matches!(self, Self::NonScheduling | Self::Newsletter | Self::Noise)
+    fn is_always_skip(self) -> bool {
+        matches!(
+            self,
+            Self::NoDeadlineTask
+                | Self::SchedulingDiscussion
+                | Self::Newsletter
+                | Self::Receipt
+                | Self::SecurityAlert
+                | Self::AccountNotification
+                | Self::Marketing
+                | Self::Noise
+                | Self::NonScheduling
+        )
     }
 }
 
@@ -1081,7 +1519,7 @@ impl From<GeminiUsageMetadata> for GeminiUsage {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -1134,9 +1572,22 @@ mod tests {
         assert!(generate_content_url(DEFAULT_GEMINI_MODEL).contains(DEFAULT_GEMINI_MODEL));
         assert!(payload.contains("responseMimeType"));
         assert!(payload.contains("responseSchema"));
-        assert!(payload.contains("classification"));
+        assert!(payload.contains("decision"));
+        assert!(payload.contains("category"));
+        assert!(payload.contains("reason"));
         assert!(!payload.contains("test-key"));
         assert!(!payload.contains(GEMINI_API_KEY_ENV));
+    }
+
+    #[test]
+    fn prompt_includes_no_fabrication_rules_and_canonical_categories() {
+        let prompt = build_gemini_prompt(&test_email(), &[]);
+
+        assert!(prompt.contains("Do not invent dates"));
+        assert!(prompt.contains("no_deadline_task"));
+        assert!(prompt.contains("security_alert"));
+        assert!(prompt.contains("calendar context only as existing schedule context"));
+        assert!(prompt.contains("Return decision create_actions"));
     }
 
     #[test]
@@ -1151,8 +1602,10 @@ mod tests {
     fn parses_gemini_event_response() {
         let output = parse_gemini_generate_content_response(gemini_response_with_text(
             r#"{
-                "classification": "event",
+                "decision": "create_actions",
+                "category": "event",
                 "confidence": 0.92,
+                "reason": "The message explicitly proposes coffee tomorrow at 3pm.",
                 "actions": [{
                     "kind": "event",
                     "title": "Coffee with Alex",
@@ -1166,7 +1619,8 @@ mod tests {
         ))
         .unwrap();
 
-        assert_eq!(GeminiClassification::Event, output.analysis.classification);
+        assert_eq!(GeminiDecision::CreateActions, output.analysis.decision);
+        assert_eq!(GeminiCategory::Event, output.analysis.category);
         assert_eq!(1, output.analysis.actions.len());
         assert_eq!(Some(12), output.usage.input_tokens);
         assert_eq!(Some(20), output.usage.total_tokens);
@@ -1176,8 +1630,10 @@ mod tests {
     fn parses_gemini_task_and_mixed_responses() {
         let task = parse_gemini_generate_content_response(gemini_response_with_text(
             r#"{
-                "classification": "task",
+                "decision": "create_actions",
+                "category": "dated_task",
                 "confidence": 0.88,
+                "reason": "The message asks for a report by an explicit Friday deadline.",
                 "actions": [{
                     "kind": "task",
                     "title": "Submit report",
@@ -1190,8 +1646,10 @@ mod tests {
         .unwrap();
         let mixed = parse_gemini_generate_content_response(gemini_response_with_text(
             r#"{
-                "classification": "mixed",
+                "decision": "create_actions",
+                "category": "event",
                 "confidence": 0.81,
+                "reason": "The message includes a concrete meeting and a follow-up deadline.",
                 "actions": [
                     {
                         "kind": "event",
@@ -1221,16 +1679,19 @@ mod tests {
     fn parses_skip_response_with_missing_optional_dates() {
         let output = parse_gemini_generate_content_response(gemini_response_with_text(
             r#"{
-                "classification": "newsletter",
+                "decision": "skip",
+                "category": "newsletter",
                 "confidence": 0.97,
+                "reason": "This is a newsletter without scheduling intent.",
                 "actions": []
             }"#,
         ))
         .unwrap();
-        let actions = actions_from_gemini_analysis(&output.analysis, &test_email()).unwrap();
+        let canonical = canonicalize_gemini_analysis(&output, &test_email()).unwrap();
 
-        assert!(output.analysis.classification.is_skip());
-        assert!(actions.is_empty());
+        assert_eq!(GeminiCategory::Newsletter, output.analysis.category);
+        assert_eq!(CanonicalAnalysisStatus::Skipped, canonical.status);
+        assert!(canonical.actions.is_empty());
     }
 
     #[test]
@@ -1244,18 +1705,125 @@ mod tests {
     #[test]
     fn invalid_dates_fail_validation() {
         let email = test_email();
-        let action = GeminiSuggestedAction {
-            kind: GeminiActionKind::Event,
-            title: Some("Coffee".to_string()),
-            summary: Some("Meet for coffee.".to_string()),
-            start_at: Some("tomorrow 3pm".to_string()),
-            end_at: Some("2026-05-09T16:00:00+01:00".to_string()),
-            deadline_at: None,
-            location: None,
-            source_excerpt: Some("Coffee tomorrow.".to_string()),
+        let output = GeminiAnalysisOutput {
+            analysis: GeminiEmailAnalysis {
+                decision: GeminiDecision::CreateActions,
+                category: GeminiCategory::Event,
+                confidence: Some(0.9),
+                reason: "The message proposes coffee.".to_string(),
+                actions: vec![GeminiSuggestedAction {
+                    kind: GeminiActionKind::Event,
+                    title: Some("Coffee".to_string()),
+                    summary: Some("Meet for coffee.".to_string()),
+                    start_at: Some("tomorrow 3pm".to_string()),
+                    end_at: Some("2026-05-09T16:00:00+01:00".to_string()),
+                    deadline_at: None,
+                    location: None,
+                    source_excerpt: Some("Coffee tomorrow.".to_string()),
+                }],
+            },
+            usage: GeminiUsage::default(),
         };
 
-        assert!(validate_gemini_action(&action, &email).is_err());
+        assert!(canonicalize_gemini_analysis(&output, &email).is_err());
+    }
+
+    #[test]
+    fn no_deadline_task_is_canonicalized_as_skipped() {
+        let output = GeminiAnalysisOutput {
+            analysis: GeminiEmailAnalysis {
+                decision: GeminiDecision::CreateActions,
+                category: GeminiCategory::DatedTask,
+                confidence: Some(0.72),
+                reason: "The message asks for an action but gives no deadline.".to_string(),
+                actions: vec![GeminiSuggestedAction {
+                    kind: GeminiActionKind::Task,
+                    title: Some("Review account".to_string()),
+                    summary: Some("Review the account notice.".to_string()),
+                    start_at: None,
+                    end_at: None,
+                    deadline_at: None,
+                    location: None,
+                    source_excerpt: Some("Action required: review your account.".to_string()),
+                }],
+            },
+            usage: GeminiUsage::default(),
+        };
+        let canonical = canonicalize_gemini_analysis(&output, &test_email()).unwrap();
+
+        assert_eq!(CanonicalAnalysisStatus::Skipped, canonical.status);
+        assert_eq!(GeminiCategory::NoDeadlineTask, canonical.category);
+        assert!(canonical.reason.contains("no deadline"));
+    }
+
+    #[test]
+    fn task_deadline_equal_to_received_at_is_treated_as_fabricated() {
+        let output = GeminiAnalysisOutput {
+            analysis: GeminiEmailAnalysis {
+                decision: GeminiDecision::CreateActions,
+                category: GeminiCategory::DatedTask,
+                confidence: Some(0.7),
+                reason: "The model guessed a deadline.".to_string(),
+                actions: vec![GeminiSuggestedAction {
+                    kind: GeminiActionKind::Task,
+                    title: Some("Review account".to_string()),
+                    summary: Some("Review the account.".to_string()),
+                    start_at: None,
+                    end_at: None,
+                    deadline_at: Some("2026-05-08T10:00:00Z".to_string()),
+                    location: None,
+                    source_excerpt: Some("Action required.".to_string()),
+                }],
+            },
+            usage: GeminiUsage::default(),
+        };
+        let canonical = canonicalize_gemini_analysis(&output, &test_email()).unwrap();
+
+        assert_eq!(CanonicalAnalysisStatus::Skipped, canonical.status);
+        assert!(canonical
+            .validation_notes
+            .iter()
+            .any(|note| note.contains("fabricated")));
+    }
+
+    #[test]
+    fn mixed_response_keeps_valid_actions_and_records_validation_notes() {
+        let output = GeminiAnalysisOutput {
+            analysis: GeminiEmailAnalysis {
+                decision: GeminiDecision::CreateActions,
+                category: GeminiCategory::Event,
+                confidence: Some(0.84),
+                reason: "The message contains one meeting and one undated follow-up.".to_string(),
+                actions: vec![
+                    GeminiSuggestedAction {
+                        kind: GeminiActionKind::Event,
+                        title: Some("Coffee with Alex".to_string()),
+                        summary: Some("Meet Alex for coffee.".to_string()),
+                        start_at: Some("2026-05-09T15:00:00+01:00".to_string()),
+                        end_at: Some("2026-05-09T16:00:00+01:00".to_string()),
+                        deadline_at: None,
+                        location: Some("Costa Coffee".to_string()),
+                        source_excerpt: Some("Coffee tomorrow at 3pm.".to_string()),
+                    },
+                    GeminiSuggestedAction {
+                        kind: GeminiActionKind::Task,
+                        title: Some("Follow up".to_string()),
+                        summary: Some("Follow up after the coffee.".to_string()),
+                        start_at: None,
+                        end_at: None,
+                        deadline_at: None,
+                        location: None,
+                        source_excerpt: Some("Follow up after.".to_string()),
+                    },
+                ],
+            },
+            usage: GeminiUsage::default(),
+        };
+        let canonical = canonicalize_gemini_analysis(&output, &test_email()).unwrap();
+
+        assert_eq!(CanonicalAnalysisStatus::Analyzed, canonical.status);
+        assert_eq!(1, canonical.actions.len());
+        assert_eq!(1, canonical.validation_notes.len());
     }
 
     #[test]
@@ -1286,8 +1854,10 @@ mod tests {
         let provider_email_id = insert_provider_email(&pool, account_id, "Meet tomorrow").await;
         let client = FakeGeminiClient::new(vec![Ok(GeminiAnalysisOutput {
             analysis: GeminiEmailAnalysis {
-                classification: GeminiClassification::Event,
+                decision: GeminiDecision::CreateActions,
+                category: GeminiCategory::Event,
                 confidence: Some(0.9),
+                reason: "The email explicitly proposes coffee tomorrow at 3pm.".to_string(),
                 actions: vec![GeminiSuggestedAction {
                     kind: GeminiActionKind::Event,
                     title: Some("Coffee with Alex".to_string()),
@@ -1337,10 +1907,13 @@ mod tests {
                 provider_email_id,
                 status: "analyzed",
                 model: DEFAULT_GEMINI_MODEL,
+                decision: Some("create_actions"),
                 classification: Some("event"),
+                reason: Some("Already analyzed."),
                 confidence: Some(0.9),
                 usage: GeminiUsage::default(),
                 actions_created: 1,
+                validation_notes: None,
                 last_error: None,
                 analyzed_at: Some("2026-05-08T10:00:00Z"),
             },
@@ -1421,6 +1994,71 @@ mod tests {
         assert!(result.stopped_reason.unwrap().contains("rate limit"));
         assert_eq!(1, client.prompt_count());
         assert_eq!(0, analysis_count.0);
+    }
+
+    #[tokio::test]
+    async fn per_email_progress_events_include_running_totals() {
+        let pool = test_pool().await;
+        let account_id = insert_test_account(&pool).await;
+        insert_provider_email(&pool, account_id, "Receipt for your order").await;
+        insert_provider_email(&pool, account_id, "Coffee tomorrow").await;
+        let client = FakeGeminiClient::new(vec![
+            Ok(GeminiAnalysisOutput {
+                analysis: GeminiEmailAnalysis {
+                    decision: GeminiDecision::CreateActions,
+                    category: GeminiCategory::Event,
+                    confidence: Some(0.91),
+                    reason: "The message explicitly proposes coffee tomorrow at 3pm.".to_string(),
+                    actions: vec![GeminiSuggestedAction {
+                        kind: GeminiActionKind::Event,
+                        title: Some("Coffee with Alex".to_string()),
+                        summary: Some("Meet Alex for coffee.".to_string()),
+                        start_at: Some("2026-05-09T15:00:00+01:00".to_string()),
+                        end_at: Some("2026-05-09T16:00:00+01:00".to_string()),
+                        deadline_at: None,
+                        location: None,
+                        source_excerpt: Some("Coffee tomorrow".to_string()),
+                    }],
+                },
+                usage: GeminiUsage::default(),
+            }),
+            Ok(GeminiAnalysisOutput {
+                analysis: GeminiEmailAnalysis {
+                    decision: GeminiDecision::Skip,
+                    category: GeminiCategory::Receipt,
+                    confidence: Some(0.96),
+                    reason: "This is a receipt without scheduling intent.".to_string(),
+                    actions: Vec::new(),
+                },
+                usage: GeminiUsage::default(),
+            }),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_for_progress = Arc::clone(&events);
+
+        let result = analyze_gmail_account_with_client_and_progress(
+            &pool,
+            account_id,
+            Some(2),
+            Some("run-1".to_string()),
+            &client,
+            move |event| {
+                events_for_progress.lock().unwrap().push(event);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let events = events.lock().unwrap();
+
+        assert_eq!(2, result.emails_considered);
+        assert_eq!(3, events.len());
+        assert_eq!("run-1", events[0].run_id);
+        assert_eq!(GmailAnalysisProgressStatus::Analyzed, events[0].status);
+        assert_eq!(1, events[0].totals.actions_created);
+        assert_eq!(GmailAnalysisProgressStatus::Skipped, events[1].status);
+        assert_eq!(2, events[1].totals.emails_considered);
+        assert_eq!(GmailAnalysisProgressStatus::Completed, events[2].status);
     }
 
     #[tokio::test]
