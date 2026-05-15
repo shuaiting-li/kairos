@@ -8,8 +8,8 @@ approve calendar writes.
 Latest prerelease:
 [v0.5.0-alpha.1](https://github.com/shuaiting-li/kairos/releases/tag/v0.5.0-alpha.1)
 
-Current development branch: `feature/gemini-llm-engine`, targeting
-`v0.6.0-alpha.1`.
+Current development focus: hardening Gemini analysis reliability and review UX
+for the next alpha prerelease.
 
 Kairos is not production-ready. The current build is intended for local
 development, security review, and early product validation.
@@ -88,9 +88,9 @@ KAIROS_GEMINI_DEBUG_OUTPUT=0
 ```
 
 `KAIROS_GEMINI_MODEL` is optional. If omitted, Kairos uses
-`gemini-2.5-flash-lite`, the current stable Flash-Lite model documented by
-Google. Use the override for local testing of preview models such as
-`gemini-3-flash-preview`.
+the backend default in `src-tauri/src/ai.rs`, currently
+`gemini-2.5-flash-lite`. Review Google's Gemini model documentation before
+changing this default for a release.
 
 Set `KAIROS_GEMINI_DEBUG_OUTPUT=1` only for local debugging. It prints parsed
 Gemini analysis JSON and token usage to the backend console after each
@@ -272,7 +272,8 @@ Then tag and publish a GitHub prerelease with the generated DMG attached.
 
 Near-term work:
 
-- Validate and release the Gemini Gmail analysis iteration.
+- Harden Gemini Gmail analysis prompts, canonicalization, and live progress
+  feedback.
 - Add explicit retry/reprocess controls for failed analysis rows.
 - Add Gmail archiving after adding a Gmail modify scope.
 - Add edit-before-approve for pending actions.
