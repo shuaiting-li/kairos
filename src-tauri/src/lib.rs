@@ -2,6 +2,7 @@ mod ai;
 mod calendar;
 mod commands;
 mod db;
+pub mod debug_cli;
 mod email;
 mod extractor;
 mod models;
