@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
 
   const GOOGLE_CALENDAR_LIST_SCOPE =
@@ -165,6 +166,43 @@
     stoppedReason: string | null;
   };
 
+  type GmailAnalysisProgressStatus = "analyzed" | "skipped" | "failed" | "stopped" | "completed";
+
+  type GmailAnalysisActionSummary = {
+    kind: "event" | "task" | string;
+    title: string;
+    startAt: string | null;
+    endAt: string | null;
+    deadlineAt: string | null;
+    location: string | null;
+  };
+
+  type GmailAnalysisRunningTotals = {
+    emailsConsidered: number;
+    analyzed: number;
+    skipped: number;
+    failed: number;
+    actionsCreated: number;
+  };
+
+  type GmailAnalysisProgressEvent = {
+    runId: string;
+    accountId: number;
+    providerEmailId: number | null;
+    sender: string | null;
+    subject: string | null;
+    receivedAt: string | null;
+    status: GmailAnalysisProgressStatus;
+    decision: string | null;
+    category: string | null;
+    reason: string | null;
+    confidence: number | null;
+    actionSummaries: GmailAnalysisActionSummary[];
+    actionsCreated: number;
+    error: string | null;
+    totals: GmailAnalysisRunningTotals;
+  };
+
   type CalendarTarget = {
     accountId: number;
     providerCalendarId: string;
@@ -212,6 +250,8 @@
   let syncingAccountId = $state<number | null>(null);
   let syncingCalendarAccountId = $state<number | null>(null);
   let analyzingGmailAccountId = $state<number | null>(null);
+  let activeAnalysisRunId = $state<string | null>(null);
+  let analysisFeed = $state<GmailAnalysisProgressEvent[]>([]);
   let gmailSyncScope = $state<GmailSyncScope>("inbox");
   let selectedCalendarByActionId = $state<Record<number, string>>({});
   let calendarConflictsByActionId = $state<Record<number, CalendarConflict[]>>({});
@@ -279,7 +319,12 @@
       });
       applyDefaultCalendarSelections(dashboard);
       await refreshConflictWarnings(dashboard);
-      notice = calendarTarget ? "Action approved in Google Calendar." : "Action approved.";
+      notice =
+        action.kind === "task"
+          ? "Local task approved."
+          : calendarTarget
+            ? "Action approved in Google Calendar."
+            : "Action approved.";
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
@@ -394,14 +439,33 @@
   }
 
   async function analyzeGmail(accountId: number) {
+    const runId = createRunId();
+    let unlisten: UnlistenFn | null = null;
+
     analyzingGmailAccountId = accountId;
+    activeAnalysisRunId = runId;
+    analysisFeed = [];
     errorMessage = null;
     notice = null;
 
     try {
+      unlisten = await listen<GmailAnalysisProgressEvent>("gmail-analysis-progress", (event) => {
+        const progress = event.payload;
+
+        if (progress.runId !== runId) {
+          return;
+        }
+
+        analysisFeed = mergeAnalysisProgress(analysisFeed, progress);
+
+        if (progress.actionsCreated > 0) {
+          void refresh();
+        }
+      });
       const result = await invoke<GmailAnalysisResult>("analyze_gmail_account", {
         accountId,
         limit: 25,
+        runId,
       });
 
       await refresh();
@@ -409,7 +473,11 @@
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
+      unlisten?.();
       analyzingGmailAccountId = null;
+      if (activeAnalysisRunId === runId) {
+        activeAnalysisRunId = null;
+      }
     }
   }
 
@@ -421,6 +489,32 @@
 
   function messageFrom(error: unknown) {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  function createRunId() {
+    return globalThis.crypto?.randomUUID?.() ?? `gmail-analysis-${Date.now()}`;
+  }
+
+  function mergeAnalysisProgress(
+    feed: GmailAnalysisProgressEvent[],
+    progress: GmailAnalysisProgressEvent,
+  ) {
+    const next = [...feed];
+
+    if (progress.providerEmailId === null) {
+      next.push(progress);
+      return next.slice(-30);
+    }
+
+    const index = next.findIndex((entry) => entry.providerEmailId === progress.providerEmailId);
+
+    if (index === -1) {
+      next.push(progress);
+    } else {
+      next[index] = progress;
+    }
+
+    return next.slice(-30);
   }
 
   function formatDateTime(value: string | null) {
@@ -448,9 +542,19 @@
   }
 
   function actionTime(action: PendingAction) {
-    return action.kind === "event"
-      ? `${formatDateTime(action.startAt)} - ${formatTime(action.endAt)}`
-      : `Due ${formatDateTime(action.deadlineAt)}`;
+    if (action.kind === "event") {
+      return `${formatDateTime(action.startAt)} - ${formatTime(action.endAt)}`;
+    }
+
+    return action.deadlineAt ? `Due ${formatDateTime(action.deadlineAt)}` : "No deadline";
+  }
+
+  function approveButtonLabel(action: PendingAction) {
+    if (action.kind === "task") {
+      return "Approve local task";
+    }
+
+    return calendarTargetForAction(action) ? "Approve in Google Calendar" : "Approve";
   }
 
   function formatTime(value: string | null) {
@@ -530,6 +634,66 @@
     }
 
     return "None";
+  }
+
+  function analysisStatusLabel(status: GmailAnalysisProgressStatus) {
+    if (status === "analyzed") {
+      return "Analyzed";
+    }
+
+    if (status === "skipped") {
+      return "Skipped";
+    }
+
+    if (status === "failed") {
+      return "Failed";
+    }
+
+    if (status === "stopped") {
+      return "Stopped";
+    }
+
+    return "Completed";
+  }
+
+  function analysisStatusClass(status: GmailAnalysisProgressStatus) {
+    if (status === "failed" || status === "stopped") {
+      return "text-red-700";
+    }
+
+    if (status === "skipped") {
+      return "text-zinc-600";
+    }
+
+    if (status === "completed") {
+      return "text-emerald-700";
+    }
+
+    return "text-zinc-900";
+  }
+
+  function categoryLabel(category: string | null) {
+    return category ? category.replaceAll("_", " ") : "";
+  }
+
+  function progressSubject(progress: GmailAnalysisProgressEvent) {
+    if (progress.status === "completed") {
+      return "Analysis completed";
+    }
+
+    if (progress.status === "stopped") {
+      return "Analysis stopped";
+    }
+
+    return progress.subject || "(No subject)";
+  }
+
+  function actionSummaryText(action: GmailAnalysisActionSummary) {
+    if (action.kind === "event") {
+      return `${action.title} · ${formatDateTime(action.startAt)} - ${formatTime(action.endAt)}`;
+    }
+
+    return `${action.title} · ${action.deadlineAt ? `Due ${formatDateTime(action.deadlineAt)}` : "No deadline"}`;
   }
 
   function gmailStatusesForAccount(accountId: number) {
@@ -767,6 +931,62 @@
           <p class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{notice}</p>
         {/if}
 
+        {#if analysisFeed.length > 0}
+          <section class="rounded-lg border border-zinc-200 bg-zinc-50">
+            <div class="flex items-center justify-between gap-3 border-b border-zinc-200 px-3 py-2">
+              <h3 class="text-xs font-semibold uppercase tracking-normal text-zinc-500">Analysis feed</h3>
+              <span class="text-xs font-medium text-zinc-600">
+                {activeAnalysisRunId ? "Running" : "Latest run"}
+              </span>
+            </div>
+            <div class="max-h-72 space-y-2 overflow-y-auto p-3">
+              {#each analysisFeed as progress}
+                <article class="rounded-md border border-zinc-200 bg-white px-3 py-2 text-sm">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <p class={`text-xs font-semibold uppercase tracking-normal ${analysisStatusClass(progress.status)}`}>
+                        {analysisStatusLabel(progress.status)}{progress.category ? ` · ${categoryLabel(progress.category)}` : ""}
+                      </p>
+                      <h4 class="mt-1 break-words font-semibold text-zinc-900">{progressSubject(progress)}</h4>
+                    </div>
+                    {#if progress.actionsCreated > 0}
+                      <span class="shrink-0 rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700">
+                        {progress.actionsCreated} action{progress.actionsCreated === 1 ? "" : "s"}
+                      </span>
+                    {/if}
+                  </div>
+
+                  {#if progress.sender || progress.receivedAt}
+                    <p class="mt-1 break-words text-xs text-zinc-500">
+                      {progress.sender || "Unknown sender"}{progress.receivedAt ? ` · ${formatDateTime(progress.receivedAt)}` : ""}
+                    </p>
+                  {/if}
+
+                  {#if progress.reason}
+                    <p class="mt-2 break-words text-sm text-zinc-700">{progress.reason}</p>
+                  {/if}
+
+                  {#if progress.error}
+                    <p class="mt-2 break-words rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700">
+                      {progress.error}
+                    </p>
+                  {/if}
+
+                  {#if progress.actionSummaries.length > 0}
+                    <div class="mt-2 space-y-1">
+                      {#each progress.actionSummaries as action}
+                        <p class="break-words rounded bg-zinc-50 px-2 py-1 text-xs text-zinc-700">
+                          {actionSummaryText(action)}
+                        </p>
+                      {/each}
+                    </div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
         {#if dashboard.pendingActions.length === 0}
           <p class="rounded-md border border-dashed border-zinc-300 px-3 py-8 text-center text-sm text-zinc-500">
             No pending actions.
@@ -800,6 +1020,12 @@
                   <dd class="break-words text-zinc-700">{action.sourceExcerpt}</dd>
                 </div>
               </dl>
+
+              {#if action.kind === "task"}
+                <p class="mt-4 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-700">
+                  Local task only; this will not create a Google Calendar event.
+                </p>
+              {/if}
 
               {#if action.kind === "event" && writableCalendars.length > 0}
                 <label class="mt-4 block">
@@ -838,7 +1064,7 @@
                   disabled={isBusy}
                   onclick={() => void approveAction(action)}
                 >
-                  Approve
+                  {approveButtonLabel(action)}
                 </button>
                 <button
                   class="rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"

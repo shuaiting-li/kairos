@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration};
 use sqlx::SqlitePool;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::{
     ai, calendar, email, extractor,
@@ -278,11 +278,17 @@ pub async fn sync_gmail_account(
 
 #[tauri::command]
 pub async fn analyze_gmail_account(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: i64,
     limit: Option<u32>,
+    run_id: Option<String>,
 ) -> Result<GmailAnalysisResult, String> {
-    ai::analyze_gmail_account(&state.pool, account_id, limit).await
+    ai::analyze_gmail_account_with_progress(&state.pool, account_id, limit, run_id, move |event| {
+        app.emit("gmail-analysis-progress", event)
+            .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 #[tauri::command]

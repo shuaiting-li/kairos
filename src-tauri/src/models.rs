@@ -266,6 +266,57 @@ pub struct GmailAnalysisResult {
     pub stopped_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailAnalysisProgressEvent {
+    pub run_id: String,
+    pub account_id: i64,
+    pub provider_email_id: Option<i64>,
+    pub sender: Option<String>,
+    pub subject: Option<String>,
+    pub received_at: Option<String>,
+    pub status: GmailAnalysisProgressStatus,
+    pub decision: Option<String>,
+    pub category: Option<String>,
+    pub reason: Option<String>,
+    pub confidence: Option<f64>,
+    pub action_summaries: Vec<GmailAnalysisActionSummary>,
+    pub actions_created: usize,
+    pub error: Option<String>,
+    pub totals: GmailAnalysisRunningTotals,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GmailAnalysisProgressStatus {
+    Analyzed,
+    Skipped,
+    Failed,
+    Stopped,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailAnalysisActionSummary {
+    pub kind: String,
+    pub title: String,
+    pub start_at: Option<String>,
+    pub end_at: Option<String>,
+    pub deadline_at: Option<String>,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailAnalysisRunningTotals {
+    pub emails_considered: usize,
+    pub analyzed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub actions_created: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarTarget {

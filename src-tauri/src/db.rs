@@ -112,12 +112,15 @@ const MIGRATIONS: &[&str] = &[
         provider_email_id INTEGER NOT NULL UNIQUE REFERENCES provider_emails(id) ON DELETE CASCADE,
         status TEXT NOT NULL CHECK (status IN ('unprocessed', 'analyzed', 'skipped', 'failed')),
         model TEXT NOT NULL,
+        decision TEXT,
         classification TEXT,
+        reason TEXT,
         confidence REAL,
         input_tokens INTEGER,
         output_tokens INTEGER,
         total_tokens INTEGER,
         actions_created INTEGER NOT NULL DEFAULT 0,
+        validation_notes TEXT,
         last_error TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -228,6 +231,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
+    ensure_provider_email_analysis_columns(pool).await?;
     ensure_schedule_item_provider_columns(pool).await?;
 
     Ok(())
@@ -394,6 +398,30 @@ async fn ensure_provider_email_columns(pool: &SqlitePool) -> Result<(), String> 
         "provider_emails",
         "history_id",
         "ALTER TABLE provider_emails ADD COLUMN history_id TEXT",
+    )
+    .await
+}
+
+async fn ensure_provider_email_analysis_columns(pool: &SqlitePool) -> Result<(), String> {
+    ensure_column(
+        pool,
+        "provider_email_analysis",
+        "decision",
+        "ALTER TABLE provider_email_analysis ADD COLUMN decision TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_email_analysis",
+        "reason",
+        "ALTER TABLE provider_email_analysis ADD COLUMN reason TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "provider_email_analysis",
+        "validation_notes",
+        "ALTER TABLE provider_email_analysis ADD COLUMN validation_notes TEXT",
     )
     .await
 }
@@ -578,6 +606,17 @@ mod tests {
         assert_eq!(1, analysis_table.0);
         assert!(provider_email_column_exists);
         assert_eq!(0, email_id_notnull);
+
+        let analysis_columns = sqlx::query("PRAGMA table_info(provider_email_analysis)")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect::<Vec<_>>();
+        assert!(analysis_columns.contains(&"decision".to_string()));
+        assert!(analysis_columns.contains(&"reason".to_string()));
+        assert!(analysis_columns.contains(&"validation_notes".to_string()));
     }
 
     #[tokio::test]
