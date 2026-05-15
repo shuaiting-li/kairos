@@ -19,12 +19,16 @@
 - Run Rust tests with `cargo test --manifest-path src-tauri/Cargo.toml`.
 - Run Rust linting with `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings`.
 - Check Rust formatting with `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`.
+- Run backend debug CLI commands with `cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- <command>`.
 
 ## Local OAuth testing
 
 - Keep real OAuth credentials in ignored local env files such as `.env`.
 - Required Google env vars are `KAIROS_GOOGLE_CLIENT_ID` and, for some Desktop OAuth clients, `KAIROS_GOOGLE_CLIENT_SECRET`.
 - Load local env vars with `set -a && source .env && set +a` before `pnpm tauri dev`.
+- For backend-only smoke tests, prefer `kairos-debug` commands such as `db summary --json`, `accounts list --json`, `gmail sync`, `gmail analyze`, and `calendar sync`.
+- `kairos-debug` defaults to the real app SQLite database and OS keychain; use `--db-path` or `KAIROS_DB_PATH` for isolated tests.
+- `kairos-debug` write commands such as account disconnect, pending approve, and pending decline require `--yes`.
 - Never commit `.env`, real OAuth credentials, access tokens, refresh tokens, or keychain payloads.
 
 ## Coding conventions

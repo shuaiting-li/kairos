@@ -146,6 +146,55 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+## Backend Debug CLI
+
+Kairos includes a Rust CLI for testing backend flows without launching the
+Tauri webview. It uses the real app SQLite database and OS keychain by default,
+so commands can exercise the same OAuth, Gmail, Gemini, Calendar, and approval
+paths as the desktop app.
+
+Show help:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- --help
+```
+
+Use `--json` for agent-friendly output:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- db summary --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- accounts list --json
+```
+
+Load `.env` before commands that need Google or Gemini credentials:
+
+```bash
+set -a && source .env && set +a
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- accounts check-token --account-id <account-id> --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- gmail sync --account-id <account-id> --scope inbox --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- gmail analyze --account-id <account-id> --limit 5 --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- calendar sync --account-id <account-id> --json
+```
+
+Use an isolated database instead of the real app DB with either `--db-path` or
+`KAIROS_DB_PATH`:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- --db-path /tmp/kairos-debug.db db summary --json
+```
+
+Write actions are guarded. Disconnecting accounts, approving pending actions,
+or declining pending actions requires `--yes`:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending list --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <task-action-id> --yes --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <event-action-id> --calendar-target <account-id>::<calendar-id> --yes --json
+```
+
+The CLI must never print OAuth tokens, refresh tokens, keychain payloads,
+Gemini API keys, raw prompts, or raw provider API payloads.
+
 Build the desktop app:
 
 ```bash
