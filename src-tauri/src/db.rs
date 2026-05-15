@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     Row, SqlitePool,
@@ -169,8 +171,20 @@ pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
     let db_path = data_dir.join("kairos.db");
+
+    connect_path(&db_path).await
+}
+
+pub async fn connect_path(db_path: &Path) -> Result<SqlitePool, String> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "Failed to create SQLite database directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
 
     let options = SqliteConnectOptions::new()
         .filename(db_path)
@@ -181,7 +195,12 @@ pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
         .max_connections(5)
         .connect_with(options)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            format!(
+                "Failed to open SQLite database at {}: {error}",
+                db_path.display()
+            )
+        })?;
 
     run_migrations(&pool).await?;
 

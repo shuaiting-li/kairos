@@ -88,7 +88,15 @@ pub async fn approve_action(
     action_id: i64,
     calendar_target: Option<CalendarTarget>,
 ) -> Result<DashboardData, String> {
-    let action = pending_action_by_id(&state.pool, action_id).await?;
+    approve_action_in_pool(&state.pool, action_id, calendar_target).await
+}
+
+pub(crate) async fn approve_action_in_pool(
+    pool: &SqlitePool,
+    action_id: i64,
+    calendar_target: Option<CalendarTarget>,
+) -> Result<DashboardData, String> {
+    let action = pending_action_by_id(pool, action_id).await?;
 
     if action.status != "pending" {
         return Err("Only pending actions can be approved.".to_string());
@@ -108,11 +116,7 @@ pub async fn approve_action(
         match calendar_target {
             Some(target) => Some(
                 calendar::create_google_calendar_event_for_action(
-                    &state.pool,
-                    &action,
-                    &start_at,
-                    &end_at,
-                    target,
+                    pool, &action, &start_at, &end_at, target,
                 )
                 .await?,
             ),
@@ -122,11 +126,7 @@ pub async fn approve_action(
         None
     };
 
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
 
     sqlx::query(
         "INSERT INTO schedule_items (
@@ -192,12 +192,19 @@ pub async fn approve_action(
     }
 
     tx.commit().await.map_err(|error| error.to_string())?;
-    load_dashboard_data(&state.pool).await
+    load_dashboard_data(pool).await
 }
 
 #[tauri::command]
 pub async fn decline_action(
     state: State<'_, AppState>,
+    action_id: i64,
+) -> Result<DashboardData, String> {
+    decline_action_in_pool(&state.pool, action_id).await
+}
+
+pub(crate) async fn decline_action_in_pool(
+    pool: &SqlitePool,
     action_id: i64,
 ) -> Result<DashboardData, String> {
     let result = sqlx::query(
@@ -206,7 +213,7 @@ pub async fn decline_action(
          WHERE id = ?1 AND status = 'pending'",
     )
     .bind(action_id)
-    .execute(&state.pool)
+    .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
 
@@ -214,7 +221,7 @@ pub async fn decline_action(
         return Err("Only pending actions can be declined.".to_string());
     }
 
-    load_dashboard_data(&state.pool).await
+    load_dashboard_data(pool).await
 }
 
 #[tauri::command]
