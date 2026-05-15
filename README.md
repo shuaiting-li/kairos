@@ -8,8 +8,8 @@ approve calendar writes.
 Latest prerelease:
 [v0.5.0-alpha.1](https://github.com/shuaiting-li/kairos/releases/tag/v0.5.0-alpha.1)
 
-Current development branch: `feature/gemini-llm-engine`, targeting
-`v0.6.0-alpha.1`.
+Current development focus: hardening Gemini analysis reliability and review UX
+for the next alpha prerelease.
 
 Kairos is not production-ready. The current build is intended for local
 development, security review, and early product validation.
@@ -88,9 +88,9 @@ KAIROS_GEMINI_DEBUG_OUTPUT=0
 ```
 
 `KAIROS_GEMINI_MODEL` is optional. If omitted, Kairos uses
-`gemini-2.5-flash-lite`, the current stable Flash-Lite model documented by
-Google. Use the override for local testing of preview models such as
-`gemini-3-flash-preview`.
+the backend default in `src-tauri/src/ai.rs`, currently
+`gemini-2.5-flash-lite`. Review Google's Gemini model documentation before
+changing this default for a release.
 
 Set `KAIROS_GEMINI_DEBUG_OUTPUT=1` only for local debugging. It prints parsed
 Gemini analysis JSON and token usage to the backend console after each
@@ -145,6 +145,55 @@ cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+## Backend Debug CLI
+
+Kairos includes a Rust CLI for testing backend flows without launching the
+Tauri webview. It uses the real app SQLite database and OS keychain by default,
+so commands can exercise the same OAuth, Gmail, Gemini, Calendar, and approval
+paths as the desktop app.
+
+Show help:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- --help
+```
+
+Use `--json` for agent-friendly output:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- db summary --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- accounts list --json
+```
+
+Load `.env` before commands that need Google or Gemini credentials:
+
+```bash
+set -a && source .env && set +a
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- accounts check-token --account-id <account-id> --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- gmail sync --account-id <account-id> --scope inbox --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- gmail analyze --account-id <account-id> --limit 5 --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- calendar sync --account-id <account-id> --json
+```
+
+Use an isolated database instead of the real app DB with either `--db-path` or
+`KAIROS_DB_PATH`:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- --db-path /tmp/kairos-debug.db db summary --json
+```
+
+Write actions are guarded. Disconnecting accounts, approving pending actions,
+or declining pending actions requires `--yes`:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending list --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <task-action-id> --yes --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <event-action-id> --calendar-target <account-id>::<calendar-id> --yes --json
+```
+
+The CLI must never print OAuth tokens, refresh tokens, keychain payloads,
+Gemini API keys, raw prompts, or raw provider API payloads.
 
 Build the desktop app:
 
@@ -223,7 +272,8 @@ Then tag and publish a GitHub prerelease with the generated DMG attached.
 
 Near-term work:
 
-- Validate and release the Gemini Gmail analysis iteration.
+- Harden Gemini Gmail analysis prompts, canonicalization, and live progress
+  feedback.
 - Add explicit retry/reprocess controls for failed analysis rows.
 - Add Gmail archiving after adding a Gmail modify scope.
 - Add edit-before-approve for pending actions.
