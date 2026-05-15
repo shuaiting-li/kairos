@@ -286,7 +286,14 @@ async fn run_gmail_command(
             render(json, &result, human_gmail_sync_result(&result))
         }
         GmailCommand::Analyze { account_id, limit } => {
-            let result = ai::analyze_gmail_account(pool, account_id, Some(limit)).await?;
+            let result = ai::analyze_gmail_account_with_progress(
+                pool,
+                account_id,
+                Some(limit),
+                Some("kairos-debug".to_string()),
+                |_| Ok(()),
+            )
+            .await?;
             render(json, &result, human_gmail_analysis_result(&result))
         }
     }
