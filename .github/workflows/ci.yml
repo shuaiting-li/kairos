@@ -21,6 +21,12 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Use Rust toolchain binaries
+        run: |
+          rust_toolchain_bin="$(dirname "$(rustup which cargo)")"
+          echo "$rust_toolchain_bin" >> "$GITHUB_PATH"
+          echo "Using Rust toolchain bin: $rust_toolchain_bin"
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
