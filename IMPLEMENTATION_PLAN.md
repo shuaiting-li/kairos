@@ -83,13 +83,17 @@ Status: complete for Gmail in `v0.5.0-alpha.1`. Outlook remains future work.
 
 ### Stage 4: Google Calendar Integration
 
-Status: complete for Google in `v0.4.0-alpha.1`. Microsoft remains future work.
+Status: complete for Google in `v0.4.0-alpha.1`, with safer approval UX and
+write tracking added after `v0.5.0-alpha.1`. Microsoft remains future work.
 
 - Calendar list sync using calendar-list readonly scope.
 - Rolling local event sync window.
 - Writable-calendar selection for event approval.
+- Edit-before-approve for pending event/task actions.
 - Approved event actions can create conservative Google Calendar events.
 - Local conflict warnings for busy overlapping events.
+- Durable `provider_write_operations` rows track pending, succeeded, and failed
+  calendar create attempts without storing raw provider responses.
 - No attendees, conference details, attachment data, or raw calendar API
   responses are stored.
 

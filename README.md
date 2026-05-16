@@ -17,7 +17,8 @@ development, security review, and early product validation.
 ## What Works
 
 - Manual local email intake with deterministic event/task extraction.
-- Pending action review with approve and decline flows.
+- Pending action review with edit-before-approve, approve, decline, and
+  conflict override flows.
 - Local SQLite persistence for source emails, synced provider email, calendar
   context, pending actions, and approved schedule items.
 - Google OAuth account connection with Authorization Code + PKCE loopback flow.
@@ -27,6 +28,8 @@ development, security review, and early product validation.
 - Local Gmail body, header, label, and attachment-metadata storage for analysis.
 - Google Calendar sync for a rolling local context window.
 - Approved event actions can be written to selected writable Google calendars.
+- Calendar writes are tracked in local provider write operation rows so failed
+  or mismatched writes are visible for repair.
 - Manual Gemini analysis of newest unprocessed synced Gmail rows.
 - Gemini-created pending actions link back to provider email rows.
 
@@ -36,7 +39,6 @@ development, security review, and early product validation.
 - Gmail archiving or inbox mutation. This requires a future Gmail modify scope.
 - Automatic/background LLM analysis.
 - Attachment content download or document parsing.
-- Edit-before-approve for pending actions.
 - Native notifications, tray badges, autostart, code signing, notarisation, or
   auto-update.
 - Production OAuth consent-screen verification work.
@@ -47,7 +49,8 @@ development, security review, and early product validation.
 - OAuth tokens are not stored in SQLite, frontend state, logs, command
   responses, or committed files.
 - SQLite stores non-secret account metadata, synced Gmail content needed for
-  local analysis, calendar metadata/events, sync state, and analysis metadata.
+  local analysis, calendar metadata/events, sync state, analysis metadata, and
+  calendar write operation status.
 - Gmail attachment bytes, raw Gmail API responses, raw RFC822 messages, and
   provider tokens are not stored.
 - The Gemini API key is read from the environment by the Rust backend only.
@@ -190,6 +193,7 @@ or declining pending actions requires `--yes`:
 cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending list --json
 cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <task-action-id> --yes --json
 cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <event-action-id> --calendar-target <account-id>::<calendar-id> --yes --json
+cargo run --manifest-path src-tauri/Cargo.toml --bin kairos-debug -- pending approve --action-id <event-action-id> --title "Edited title" --start 2026-05-06T14:00:00Z --end 2026-05-06T15:00:00Z --location "Room 1" --calendar-target <account-id>::<calendar-id> --allow-conflicts --yes --json
 ```
 
 The CLI must never print OAuth tokens, refresh tokens, keychain payloads,
@@ -229,6 +233,11 @@ src-tauri/src/scheduler.rs
 SQLite data is stored in the platform app-data directory for
 `com.shuaiting.kairos`.
 
+Calendar approval writes are recorded in `provider_write_operations` before the
+Google write is attempted. Successful writes store the provider event id/link;
+failed writes store a short error message and leave the pending action
+reviewable.
+
 ## Manual Smoke Test
 
 1. Load `.env` and start the app with `pnpm tauri dev`.
@@ -238,9 +247,13 @@ SQLite data is stored in the platform app-data directory for
 5. Click **Analyze Gmail**.
 6. Confirm scheduling email creates pending actions and newsletters/noise are
    skipped.
-7. Approve an event into a writable Google Calendar and verify it appears in
-   Google Calendar.
-8. Inspect SQLite only if needed to confirm secrets, raw model responses, raw
+7. Edit a pending event title, start/end time, location, and calendar target,
+   then approve it into a writable Google Calendar and verify the edited values
+   appear in Google Calendar.
+8. Create or pick a pending event that overlaps synced calendar context. Confirm
+   the first approval attempt is blocked by a conflict warning, then choose the
+   explicit approve-anyway path and verify the event is written.
+9. Inspect SQLite only if needed to confirm secrets, raw model responses, raw
    provider responses, and attachment bytes are absent.
 
 ## Release Process
@@ -276,7 +289,6 @@ Near-term work:
   feedback.
 - Add explicit retry/reprocess controls for failed analysis rows.
 - Add Gmail archiving after adding a Gmail modify scope.
-- Add edit-before-approve for pending actions.
 - Add automatic/background LLM analysis behind an explicit user setting.
 - Add Microsoft OAuth, Outlook mail sync, and Microsoft Calendar support.
 

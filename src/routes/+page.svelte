@@ -92,6 +92,21 @@
     syncedAt: string;
   };
 
+  type ProviderWriteOperationSummary = {
+    id: number;
+    actionId: number;
+    provider: "google";
+    providerAccountId: number;
+    providerCalendarId: string;
+    operationType: "create_event";
+    status: "pending" | "succeeded" | "failed";
+    providerEventId: string | null;
+    providerEventLink: string | null;
+    errorMessage: string | null;
+    createdAt: string;
+    updatedAt: string;
+  };
+
   type DashboardData = {
     pendingActions: PendingAction[];
     schedule: ScheduleItem[];
@@ -101,6 +116,7 @@
     gmailAnalysisStatuses: GmailAnalysisStatusSummary[];
     providerCalendars: ProviderCalendarSummary[];
     providerCalendarEvents: ProviderCalendarEventSummary[];
+    providerWriteOperations: ProviderWriteOperationSummary[];
   };
 
   type AccountSummary = {
@@ -229,6 +245,35 @@
     allDay: boolean;
   };
 
+  type ApproveActionInput = {
+    actionId: number;
+    title: string;
+    kind: PendingAction["kind"];
+    startAt: string | null;
+    endAt: string | null;
+    deadlineAt: string | null;
+    location: string | null;
+    summary: string | null;
+    calendarTarget: CalendarTarget | null;
+    allowConflicts: boolean;
+  };
+
+  type ApproveActionOutput = {
+    status: "approved" | "conflict";
+    dashboard: DashboardData;
+    conflicts: CalendarConflict[];
+    message: string | null;
+  };
+
+  type PendingActionDraft = {
+    title: string;
+    startAt: string;
+    endAt: string;
+    deadlineAt: string;
+    location: string;
+    summary: string;
+  };
+
   let dashboard = $state<DashboardData>({
     pendingActions: [],
     schedule: [],
@@ -238,6 +283,7 @@
     gmailAnalysisStatuses: [],
     providerCalendars: [],
     providerCalendarEvents: [],
+    providerWriteOperations: [],
   });
   let accounts = $state<AccountSummary[]>([]);
   let googleAccounts = $derived(accounts.filter((account) => account.provider === "google"));
@@ -255,6 +301,8 @@
   let gmailSyncScope = $state<GmailSyncScope>("inbox");
   let selectedCalendarByActionId = $state<Record<number, string>>({});
   let calendarConflictsByActionId = $state<Record<number, CalendarConflict[]>>({});
+  let actionDraftsById = $state<Record<number, PendingActionDraft>>({});
+  let conflictOverrideByActionId = $state<Record<number, boolean>>({});
   let errorMessage = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
@@ -271,6 +319,7 @@
 
       dashboard = dashboardData;
       accounts = accountData;
+      applyPendingActionDrafts(dashboardData);
       applyDefaultCalendarSelections(dashboardData);
       await refreshConflictWarnings(dashboardData);
     } catch (error) {
@@ -311,20 +360,40 @@
     notice = null;
 
     try {
-      const calendarTarget = action.kind === "event" ? calendarTargetForAction(action) : null;
+      const input = approveInputForAction(
+        action,
+        Boolean(conflictOverrideByActionId[action.id]),
+      );
+      const output = await invoke<ApproveActionOutput>("approve_action", { input });
 
-      dashboard = await invoke<DashboardData>("approve_action", {
-        actionId: action.id,
-        calendarTarget,
-      });
-      applyDefaultCalendarSelections(dashboard);
-      await refreshConflictWarnings(dashboard);
+      dashboard = output.dashboard;
+      applyPendingActionDrafts(output.dashboard);
+      applyDefaultCalendarSelections(output.dashboard);
+
+      if (output.status === "conflict") {
+        calendarConflictsByActionId = {
+          ...calendarConflictsByActionId,
+          [action.id]: output.conflicts,
+        };
+        conflictOverrideByActionId = {
+          ...conflictOverrideByActionId,
+          [action.id]: true,
+        };
+        errorMessage =
+          output.message ||
+          "Calendar conflicts were found. Review them and approve again only if the overlap is intentional.";
+        return;
+      }
+
+      conflictOverrideByActionId = omitRecordKey(conflictOverrideByActionId, action.id);
+      await refreshConflictWarnings(output.dashboard);
       notice =
-        action.kind === "task"
+        output.message ||
+        (action.kind === "task"
           ? "Local task approved."
-          : calendarTarget
+          : input.calendarTarget
             ? "Action approved in Google Calendar."
-            : "Action approved.";
+            : "Action approved.");
     } catch (error) {
       errorMessage = messageFrom(error);
     } finally {
@@ -339,6 +408,7 @@
 
     try {
       dashboard = await invoke<DashboardData>("decline_action", { actionId });
+      applyPendingActionDrafts(dashboard);
       applyDefaultCalendarSelections(dashboard);
       await refreshConflictWarnings(dashboard);
       notice = "Action declined.";
@@ -356,6 +426,7 @@
 
     try {
       dashboard = await invoke<DashboardData>("reset_demo_data");
+      applyPendingActionDrafts(dashboard);
       applyDefaultCalendarSelections(dashboard);
       await refreshConflictWarnings(dashboard);
       notice = "Local data cleared.";
@@ -550,6 +621,10 @@
   }
 
   function approveButtonLabel(action: PendingAction) {
+    if (action.kind === "event" && hasConflictOverride(action)) {
+      return "Approve anyway";
+    }
+
     if (action.kind === "task") {
       return "Approve local task";
     }
@@ -758,6 +833,75 @@
     );
   }
 
+  function applyPendingActionDrafts(data: DashboardData) {
+    const nextDrafts: Record<number, PendingActionDraft> = {};
+    const nextOverrides: Record<number, boolean> = {};
+
+    for (const action of data.pendingActions) {
+      nextDrafts[action.id] = actionDraftsById[action.id] ?? draftFromAction(action);
+
+      if (conflictOverrideByActionId[action.id]) {
+        nextOverrides[action.id] = true;
+      }
+    }
+
+    actionDraftsById = nextDrafts;
+    conflictOverrideByActionId = nextOverrides;
+  }
+
+  function draftFromAction(action: PendingAction): PendingActionDraft {
+    return {
+      title: action.title,
+      startAt: dateTimeInputValue(action.startAt),
+      endAt: dateTimeInputValue(action.endAt),
+      deadlineAt: dateTimeInputValue(action.deadlineAt),
+      location: action.location ?? "",
+      summary: action.summary,
+    };
+  }
+
+  function draftForAction(action: PendingAction): PendingActionDraft {
+    return actionDraftsById[action.id] ?? draftFromAction(action);
+  }
+
+  function updateActionDraft(action: PendingAction, patch: Partial<PendingActionDraft>) {
+    actionDraftsById = {
+      ...actionDraftsById,
+      [action.id]: {
+        ...draftForAction(action),
+        ...patch,
+      },
+    };
+
+    if ("startAt" in patch || "endAt" in patch || "deadlineAt" in patch) {
+      conflictOverrideByActionId = omitRecordKey(conflictOverrideByActionId, action.id);
+      void refreshConflictWarning(action);
+    }
+  }
+
+  function approveInputForAction(
+    action: PendingAction,
+    allowConflicts: boolean,
+  ): ApproveActionInput {
+    const draft = draftForAction(action);
+
+    return {
+      actionId: action.id,
+      title: draft.title,
+      kind: action.kind,
+      startAt: action.kind === "event" ? dateTimeInputToIso(draft.startAt) : null,
+      endAt: action.kind === "event" ? dateTimeInputToIso(draft.endAt) : null,
+      deadlineAt:
+        action.kind === "task"
+          ? dateTimeInputToIso(draft.deadlineAt || draft.startAt)
+          : dateTimeInputToIso(draft.deadlineAt),
+      location: trimmedOrNull(draft.location),
+      summary: trimmedOrNull(draft.summary),
+      calendarTarget: action.kind === "event" ? calendarTargetForAction(action) : null,
+      allowConflicts,
+    };
+  }
+
   function applyDefaultCalendarSelections(data: DashboardData) {
     const defaultCalendar = defaultWritableCalendar(data.providerCalendars);
     const nextSelections: Record<number, string> = {};
@@ -812,15 +956,62 @@
     return calendarConflictsByActionId[action.id] ?? [];
   }
 
-  async function refreshConflictWarnings(data: DashboardData) {
-    const eventActions = data.pendingActions.filter(
-      (action) => action.kind === "event" && action.startAt && action.endAt,
+  function latestFailedWriteForAction(action: PendingAction) {
+    return (
+      dashboard.providerWriteOperations.find(
+        (operation) => operation.actionId === action.id && operation.status === "failed",
+      ) ?? null
     );
+  }
+
+  function hasConflictOverride(action: PendingAction) {
+    return Boolean(conflictOverrideByActionId[action.id]);
+  }
+
+  async function refreshConflictWarning(action: PendingAction) {
+    if (action.kind !== "event") {
+      return;
+    }
+
+    const draft = draftForAction(action);
+    const startAt = dateTimeInputToIso(draft.startAt);
+    const endAt = dateTimeInputToIso(draft.endAt);
+
+    if (!startAt || !endAt) {
+      calendarConflictsByActionId = omitRecordKey(calendarConflictsByActionId, action.id);
+      return;
+    }
+
+    try {
+      const conflicts = await invoke<CalendarConflict[]>("check_calendar_conflicts", {
+        startAt,
+        endAt,
+      });
+
+      calendarConflictsByActionId = {
+        ...calendarConflictsByActionId,
+        [action.id]: conflicts,
+      };
+    } catch {
+      calendarConflictsByActionId = omitRecordKey(calendarConflictsByActionId, action.id);
+    }
+  }
+
+  async function refreshConflictWarnings(data: DashboardData) {
+    const eventActions = data.pendingActions.filter((action) => action.kind === "event");
     const entries = await Promise.all(
       eventActions.map(async (action) => {
+        const draft = actionDraftsById[action.id] ?? draftFromAction(action);
+        const startAt = dateTimeInputToIso(draft.startAt);
+        const endAt = dateTimeInputToIso(draft.endAt);
+
+        if (!startAt || !endAt) {
+          return [action.id, []] as const;
+        }
+
         const conflicts = await invoke<CalendarConflict[]>("check_calendar_conflicts", {
-          startAt: action.startAt,
-          endAt: action.endAt,
+          startAt,
+          endAt,
         });
 
         return [action.id, conflicts] as const;
@@ -828,6 +1019,50 @@
     );
 
     calendarConflictsByActionId = Object.fromEntries(entries);
+  }
+
+  function dateTimeInputValue(value: string | null) {
+    if (!value) {
+      return "";
+    }
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+      return "";
+    }
+
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    const hour = String(date.getHours()).padStart(2, "0");
+    const minute = String(date.getMinutes()).padStart(2, "0");
+
+    return `${year}-${month}-${day}T${hour}:${minute}`;
+  }
+
+  function dateTimeInputToIso(value: string) {
+    const trimmed = value.trim();
+
+    if (!trimmed) {
+      return null;
+    }
+
+    const date = new Date(trimmed);
+
+    return Number.isNaN(date.getTime()) ? trimmed : date.toISOString();
+  }
+
+  function trimmedOrNull(value: string) {
+    const trimmed = value.trim();
+
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  function omitRecordKey<T>(record: Record<number, T>, key: number) {
+    const { [key]: _removed, ...rest } = record;
+
+    return rest;
   }
 </script>
 
@@ -993,33 +1228,82 @@
           </p>
         {:else}
           {#each dashboard.pendingActions as action}
+            {@const draft = draftForAction(action)}
+            {@const conflicts = conflictsForAction(action)}
+            {@const failedWrite = latestFailedWriteForAction(action)}
             <article class="rounded-lg border border-zinc-200 p-4">
               <div class="flex min-w-0 items-start justify-between gap-3">
                 <div class="min-w-0">
                   <p class="text-xs font-semibold uppercase tracking-normal text-zinc-500">{action.kind}</p>
-                  <h3 class="mt-1 break-words text-base font-semibold">{action.title}</h3>
+                  <h3 class="mt-1 break-words text-base font-semibold">{draft.title || "(Untitled)"}</h3>
                 </div>
                 <span class="shrink-0 rounded-full bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-600">
                   {formatDateTime(action.createdAt)}
                 </span>
               </div>
 
-              <dl class="mt-3 grid gap-2 text-sm">
-                <div>
-                  <dt class="text-zinc-500">Time</dt>
-                  <dd class="font-medium text-zinc-900">{actionTime(action)}</dd>
-                </div>
-                {#if action.location}
-                  <div>
-                    <dt class="text-zinc-500">Location</dt>
-                    <dd class="break-words font-medium text-zinc-900">{action.location}</dd>
+              <div class="mt-4 grid gap-3">
+                <label class="block">
+                  <span class="mb-1 block text-sm font-medium text-zinc-700">Title</span>
+                  <input
+                    class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                    value={draft.title}
+                    disabled={isBusy}
+                    oninput={(event) => updateActionDraft(action, { title: event.currentTarget.value })}
+                  />
+                </label>
+
+                {#if action.kind === "event"}
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <label class="block">
+                      <span class="mb-1 block text-sm font-medium text-zinc-700">Start</span>
+                      <input
+                        class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                        type="datetime-local"
+                        value={draft.startAt}
+                        disabled={isBusy}
+                        oninput={(event) => updateActionDraft(action, { startAt: event.currentTarget.value })}
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="mb-1 block text-sm font-medium text-zinc-700">End</span>
+                      <input
+                        class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                        type="datetime-local"
+                        value={draft.endAt}
+                        disabled={isBusy}
+                        oninput={(event) => updateActionDraft(action, { endAt: event.currentTarget.value })}
+                      />
+                    </label>
                   </div>
+                {:else}
+                  <label class="block">
+                    <span class="mb-1 block text-sm font-medium text-zinc-700">Deadline</span>
+                    <input
+                      class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                      type="datetime-local"
+                      value={draft.deadlineAt || draft.startAt}
+                      disabled={isBusy}
+                      oninput={(event) => updateActionDraft(action, { deadlineAt: event.currentTarget.value })}
+                    />
+                  </label>
                 {/if}
-                <div>
-                  <dt class="text-zinc-500">Source</dt>
-                  <dd class="break-words text-zinc-700">{action.sourceExcerpt}</dd>
+
+                <label class="block">
+                  <span class="mb-1 block text-sm font-medium text-zinc-700">Location</span>
+                  <input
+                    class="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-zinc-900"
+                    value={draft.location}
+                    disabled={isBusy}
+                    oninput={(event) => updateActionDraft(action, { location: event.currentTarget.value })}
+                  />
+                </label>
+
+                <div class="rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm">
+                  <p class="text-xs font-semibold uppercase tracking-normal text-zinc-500">Source</p>
+                  <p class="mt-1 break-words text-zinc-700">{action.sourceExcerpt}</p>
                 </div>
-              </dl>
+              </div>
 
               {#if action.kind === "task"}
                 <p class="mt-4 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-700">
@@ -1046,14 +1330,25 @@
                 </label>
               {/if}
 
-              {#if conflictsForAction(action).length > 0}
+              {#if failedWrite}
+                <div class="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+                  <p class="font-semibold">Calendar write failed</p>
+                  <p class="mt-1 break-words">{failedWrite.errorMessage || "Google Calendar did not accept the write."}</p>
+                  <p class="mt-1 text-xs text-red-600">The action is still pending.</p>
+                </div>
+              {/if}
+
+              {#if conflicts.length > 0}
                 <div class="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
                   <p class="font-semibold">Calendar conflict</p>
-                  {#each conflictsForAction(action).slice(0, 2) as conflict}
+                  {#each conflicts.slice(0, 2) as conflict}
                     <p class="mt-1 break-words">
                       {conflict.eventSummary} on {conflict.calendarSummary}, {formatDateTime(conflict.startAt)}
                     </p>
                   {/each}
+                  {#if hasConflictOverride(action)}
+                    <p class="mt-2 text-xs font-medium">Approve anyway will create the event despite this overlap.</p>
+                  {/if}
                 </div>
               {/if}
 

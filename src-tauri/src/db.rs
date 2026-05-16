@@ -164,6 +164,24 @@ const MIGRATIONS: &[&str] = &[
         ON provider_calendar_events(account_id, start_at);",
     "CREATE INDEX IF NOT EXISTS idx_provider_calendar_events_calendar_start
         ON provider_calendar_events(account_id, provider_calendar_id, start_at);",
+    "CREATE TABLE IF NOT EXISTS provider_write_operations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        action_id INTEGER NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('google')),
+        provider_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider_calendar_id TEXT NOT NULL,
+        operation_type TEXT NOT NULL CHECK (operation_type IN ('create_event')),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
+        provider_event_id TEXT,
+        provider_event_link TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_provider_write_operations_action
+        ON provider_write_operations(action_id, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_provider_write_operations_status
+        ON provider_write_operations(status, updated_at);",
 ];
 
 pub async fn connect(app: &AppHandle) -> Result<SqlitePool, String> {
@@ -233,6 +251,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     ensure_provider_email_analysis_columns(pool).await?;
     ensure_schedule_item_provider_columns(pool).await?;
+    ensure_provider_write_operations_table(pool).await?;
 
     Ok(())
 }
@@ -462,6 +481,44 @@ async fn ensure_schedule_item_provider_columns(pool: &SqlitePool) -> Result<(), 
         "ALTER TABLE schedule_items ADD COLUMN provider_event_link TEXT",
     )
     .await
+}
+
+async fn ensure_provider_write_operations_table(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS provider_write_operations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_id INTEGER NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL CHECK (provider IN ('google')),
+            provider_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            provider_calendar_id TEXT NOT NULL,
+            operation_type TEXT NOT NULL CHECK (operation_type IN ('create_event')),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
+            provider_event_id TEXT,
+            provider_event_link TEXT,
+            error_message TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_provider_write_operations_action
+         ON provider_write_operations(action_id, created_at);",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_provider_write_operations_status
+         ON provider_write_operations(status, updated_at);",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    Ok(())
 }
 
 async fn ensure_column(
@@ -726,5 +783,38 @@ mod tests {
         assert!(provider_columns.contains(&"provider_account_id".to_string()));
         assert!(provider_columns.contains(&"provider_calendar_id".to_string()));
         assert!(provider_columns.contains(&"provider_event_id".to_string()));
+    }
+
+    #[tokio::test]
+    async fn migrations_create_provider_write_operations_table() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let write_operation_table: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM sqlite_master
+             WHERE type = 'table' AND name = 'provider_write_operations'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let columns = sqlx::query("PRAGMA table_info(provider_write_operations)")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect::<Vec<_>>();
+
+        assert_eq!(1, write_operation_table.0);
+        assert!(columns.contains(&"provider_account_id".to_string()));
+        assert!(columns.contains(&"provider_calendar_id".to_string()));
+        assert!(columns.contains(&"provider_event_id".to_string()));
+        assert!(columns.contains(&"error_message".to_string()));
     }
 }
