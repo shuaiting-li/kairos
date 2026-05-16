@@ -144,6 +144,30 @@ pub struct ProviderCalendarEventSummary {
     pub synced_at: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveActionInput {
+    pub action_id: i64,
+    pub title: String,
+    pub kind: String,
+    pub start_at: Option<String>,
+    pub end_at: Option<String>,
+    pub deadline_at: Option<String>,
+    pub location: Option<String>,
+    pub summary: Option<String>,
+    pub calendar_target: Option<CalendarTarget>,
+    pub allow_conflicts: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveActionOutput {
+    pub status: String,
+    pub dashboard: DashboardData,
+    pub conflicts: Vec<CalendarConflict>,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardData {
@@ -155,6 +179,7 @@ pub struct DashboardData {
     pub gmail_analysis_statuses: Vec<GmailAnalysisStatusSummary>,
     pub provider_calendars: Vec<ProviderCalendarSummary>,
     pub provider_calendar_events: Vec<ProviderCalendarEventSummary>,
+    pub provider_write_operations: Vec<ProviderWriteOperationSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -317,7 +342,7 @@ pub struct GmailAnalysisRunningTotals {
     pub actions_created: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarTarget {
     pub account_id: i64,
@@ -347,4 +372,21 @@ pub struct CalendarConflict {
     pub start_at: String,
     pub end_at: String,
     pub all_day: bool,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderWriteOperationSummary {
+    pub id: i64,
+    pub action_id: i64,
+    pub provider: String,
+    pub provider_account_id: i64,
+    pub provider_calendar_id: String,
+    pub operation_type: String,
+    pub status: String,
+    pub provider_event_id: Option<String>,
+    pub provider_event_link: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }

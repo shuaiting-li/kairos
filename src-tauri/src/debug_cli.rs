@@ -7,9 +7,10 @@ use sqlx::SqlitePool;
 use crate::{
     ai, calendar, commands, db, email,
     models::{
-        AccountSummary, CalendarConflict, CalendarTarget, DashboardData, GmailAnalysisResult,
-        GmailAnalysisStatusSummary, GmailSyncResult, GmailSyncScope, GmailSyncStatusSummary,
-        PendingAction, ProviderCalendarEventSummary, ProviderCalendarSummary, ProviderEmailSummary,
+        AccountSummary, ApproveActionInput, CalendarConflict, CalendarTarget, DashboardData,
+        GmailAnalysisResult, GmailAnalysisStatusSummary, GmailSyncResult, GmailSyncScope,
+        GmailSyncStatusSummary, PendingAction, ProviderCalendarEventSummary,
+        ProviderCalendarSummary, ProviderEmailSummary,
     },
     oauth,
 };
@@ -148,7 +149,19 @@ enum PendingCommand {
         #[arg(long)]
         action_id: i64,
         #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        start: Option<String>,
+        #[arg(long)]
+        end: Option<String>,
+        #[arg(long)]
+        deadline: Option<String>,
+        #[arg(long)]
+        location: Option<String>,
+        #[arg(long)]
         calendar_target: Option<String>,
+        #[arg(long)]
+        allow_conflicts: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -348,16 +361,51 @@ async fn run_pending_command(
         }
         PendingCommand::Approve {
             action_id,
+            title,
+            start,
+            end,
+            deadline,
+            location,
             calendar_target,
+            allow_conflicts,
             yes,
         } => {
             require_yes(yes, "approve a pending action")?;
+            let action = pending_action(pool, action_id).await?;
             let target = calendar_target
                 .as_deref()
                 .map(parse_calendar_target)
                 .transpose()?;
-            let dashboard = commands::approve_action_in_pool(pool, action_id, target).await?;
-            render_dashboard_mutation(json, "Approved pending action.", dashboard)
+            let input = ApproveActionInput {
+                action_id,
+                title: title.unwrap_or(action.title),
+                kind: action.kind,
+                start_at: start.or(action.start_at),
+                end_at: end.or(action.end_at),
+                deadline_at: deadline.or(action.deadline_at),
+                location: location.or(action.location),
+                summary: Some(action.summary),
+                calendar_target: target,
+                allow_conflicts,
+            };
+            let output = commands::approve_action_in_pool(pool, input).await?;
+            let message = output
+                .message
+                .clone()
+                .unwrap_or_else(|| "Approved pending action.".to_string());
+
+            if output.status == "conflict" {
+                return render(
+                    json,
+                    &output,
+                    format!(
+                        "Approval blocked by calendar conflicts.\n{}",
+                        human_conflicts(&output.conflicts)
+                    ),
+                );
+            }
+
+            render_dashboard_mutation(json, &message, output.dashboard)
         }
         PendingCommand::Decline { action_id, yes } => {
             require_yes(yes, "decline a pending action")?;
@@ -538,6 +586,20 @@ async fn pending_actions(pool: &SqlitePool) -> Result<Vec<PendingAction>, String
          ORDER BY created_at DESC, id DESC",
     )
     .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn pending_action(pool: &SqlitePool, action_id: i64) -> Result<PendingAction, String> {
+    sqlx::query_as::<_, PendingAction>(
+        "SELECT
+            id, email_id, provider_email_id, kind, title, summary, start_at, end_at, deadline_at,
+            location, source_excerpt, status, created_at
+         FROM pending_actions
+         WHERE id = ?1",
+    )
+    .bind(action_id)
+    .fetch_one(pool)
     .await
     .map_err(|error| error.to_string())
 }
